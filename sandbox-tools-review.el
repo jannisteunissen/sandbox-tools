@@ -43,21 +43,34 @@ Changes under them are still listed and can be applied."
   (declare (indent 0))
   `(with-temp-buffer (cons (progn ,@body) (buffer-string))))
 
+(defun sandbox-tools--review-args (root command)
+  "Return the `bwrap' arguments that run COMMAND against project ROOT.
+ROOT is bound read-only at /real, and with the overlay's changes on
+top at /merged."
+  (let ((real (directory-file-name root)))
+    `(,@(sandbox-tools--base-args)
+      "--ro-bind" ,real "/real"
+      ;; The last --overlay-src is the top layer.
+      "--overlay-src" ,real
+      "--overlay-src" ,(sandbox-tools--dir root "upper")
+      "--ro-overlay" "/merged"
+      "--" ,@command)))
+
 (defun sandbox-tools--review (root &rest command)
   "Run COMMAND in a sandbox that shows project ROOT twice, read-only.
 /real is the project as it is on the host; /merged is the project with
 the sandbox's changes on top.  Output goes to the current buffer.
 Return the exit status."
   (sandbox-tools--check-idle root)
-  (let ((real (directory-file-name root)))
-    (apply #'call-process "bwrap" nil t nil
-           `(,@(sandbox-tools--base-args)
-             "--ro-bind" ,real "/real"
-             ;; The last --overlay-src is the top layer.
-             "--overlay-src" ,real
-             "--overlay-src" ,(sandbox-tools--dir root "upper")
-             "--ro-overlay" "/merged"
-             "--" ,@command))))
+  (apply #'call-process "bwrap" nil t nil
+         (sandbox-tools--review-args root command)))
+
+(defun sandbox-tools--review-with-input (root infile &rest command)
+  "Like `sandbox-tools--review', but feed file INFILE to COMMAND's stdin.
+Use this instead of positional arguments when the list can be large."
+  (sandbox-tools--check-idle root)
+  (apply #'call-process "bwrap" infile t nil
+         (sandbox-tools--review-args root command)))
 
 (defun sandbox-tools--exit-ok-p (status &optional max)
   "Non-nil if `call-process' STATUS is an exit code no greater than MAX.
@@ -151,8 +164,8 @@ deletions.  Lines for hidden paths are moved to the end."
       (append (seq-remove hidden lines) (seq-filter hidden lines)))))
 
 (defconst sandbox-tools--diff-script "
-max=$1; limit=$2; shift 2
-for f; do
+max=$1; limit=$2
+while IFS= read -r f; do
   r=/real/$f; m=/merged/$f
   { [ -d \"$m\" ] || [ -d \"$r\" ]; } && continue
   s=$(stat -c %s -- \"$m\" 2>/dev/null || echo 0)
@@ -164,8 +177,8 @@ for f; do
   [ $? -le 1 ] || echo \"# $f: diff failed\"
 done | head -c \"$limit\"
 "
-  "Shell script that diffs each path passed as a positional argument.
-First two arguments are the size limit per file and the total limit.")
+  "Shell script that diffs each path read from stdin, one per line.
+Its two arguments are the per-file and total size limits.")
 
 (defun sandbox-tools--diff-paths (summary)
   "Relative paths named by SUMMARY, minus `sandbox-tools-review-exclude'."
@@ -179,13 +192,19 @@ First two arguments are the size limit per file and the total limit.")
   "Insert a size-limited unified diff of the files in SUMMARY at point."
   (let ((paths (sandbox-tools--diff-paths summary)))
     (when paths
-      ;; If you routinely exceed a few thousand files, feed PATHS on
-      ;; stdin instead: ARG_MAX caps a single command line at ~2MB.
-      (apply #'sandbox-tools--review root
-             "sh" "-c" sandbox-tools--diff-script "sh"
-             (number-to-string sandbox-tools-diff-max-file-size)
-             (number-to-string sandbox-tools-diff-max-output)
-             paths)
+      ;; Pass PATHS on stdin: a few thousand paths would exceed ARG_MAX.
+      (let ((list-file (make-temp-file "sandbox-tools-diff")))
+        (unwind-protect
+            (progn
+              (let ((coding-system-for-write 'utf-8-unix))
+                (with-temp-file list-file
+                  (insert (string-join paths "\n") "\n")))
+              (sandbox-tools--review-with-input
+               root list-file
+               "sh" "-c" sandbox-tools--diff-script "sh"
+               (number-to-string sandbox-tools-diff-max-file-size)
+               (number-to-string sandbox-tools-diff-max-output)))
+          (delete-file list-file)))
       (when (>= (buffer-size) sandbox-tools-diff-max-output)
         (insert "\n# ... diff truncated\n")))))
 
