@@ -131,6 +131,9 @@ btrfs); overlayfs fails on tmpfs and some network filesystems."
 
 (defconst sandbox-tools--workdir "/workspace" "Project path inside the sandbox.")
 (defconst sandbox-tools--homedir "/home/sandbox" "HOME inside the sandbox.")
+(defconst sandbox-tools--allowed-dirs
+  (list sandbox-tools--workdir "/tmp" sandbox-tools--homedir)
+  "Sandbox directories the file tools may access.")
 
 (defun sandbox-tools--check-programs (&rest programs)
   "Signal a `user-error' unless all host PROGRAMS are on `exec-path'."
@@ -190,12 +193,20 @@ Projects are told apart by basename plus a hash of the full path."
     dir))
 
 (defun sandbox-tools--check-path (path)
-  "Signal a `user-error' unless PATH is a relative path inside the project."
+  "Signal a `user-error' unless PATH is inside an allowed sandbox directory.
+Relative paths are taken relative to `sandbox-tools--workdir'."
   (unless (and (stringp path) (not (string-empty-p path)))
-    (user-error "Path argument is missing or empty; supply a relative file name"))
-  (let ((root (sandbox-tools-root)))
-    (unless (file-in-directory-p (expand-file-name path root) root)
-      (user-error "Refusing unsafe path: %s (escapes sandbox root)" path))))
+    (user-error "Path argument is missing or empty; supply a file name"))
+  (sandbox-tools-root)                  ; still validate the project
+  ;; Normalize lexically (resolves ".." and "~").  Don't use
+  ;; `file-in-directory-p', which would consult the host filesystem.
+  (let ((abs (file-name-as-directory
+              (expand-file-name path sandbox-tools--workdir))))
+    (unless (seq-some (lambda (dir)
+                        (string-prefix-p (file-name-as-directory dir) abs))
+                      sandbox-tools--allowed-dirs)
+      (user-error "Refusing path %s (allowed: %s)"
+                  path (string-join sandbox-tools--allowed-dirs ", ")))))
 
 ;;;; bwrap arguments
 
