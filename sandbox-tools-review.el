@@ -340,11 +340,24 @@ out unselected."
     (string-prefix-p root
                      (file-name-as-directory (file-truename abs)))))
 
+(defun sandbox-tools--copy-directory-metadata (root path)
+  "Copy mode and timestamp of directory PATH under ROOT from the overlay.
+PATH must end in a slash and the directory must already exist in ROOT."
+  (let* ((rel (directory-file-name path))
+         (src (expand-file-name rel (sandbox-tools--path root "upper")))
+         (dst (expand-file-name rel root)))
+    (unless (sandbox-tools--safe-host-path-p root rel)
+      (error "Refusing to update directory %s: resolves outside the project"
+             path))
+    (when (file-directory-p src)
+      (set-file-modes dst (file-modes src))
+      (set-file-times dst (file-attribute-modification-time
+                           (file-attributes src))))))
+
 (defun sandbox-tools--copy-directory (root path)
   "Create directory PATH under ROOT from the overlay, copying metadata.
 PATH must end in a slash.  Return an itemized description."
   (let* ((rel (directory-file-name path))
-         (src (expand-file-name rel (sandbox-tools--path root "upper")))
          (dst (expand-file-name rel root)))
     (unless (sandbox-tools--safe-host-path-p root rel)
       (error "Refusing to create directory %s: resolves outside the project"
@@ -354,10 +367,7 @@ PATH must end in a slash.  Return an itemized description."
       (delete-file dst))
     (unless (file-directory-p dst)
       (make-directory dst t))
-    (when (file-directory-p src)
-      (set-file-modes dst (file-modes src))
-      (set-file-times dst (file-attribute-modification-time
-                           (file-attributes src))))
+    (sandbox-tools--copy-directory-metadata root path)
     (concat "cd+++++++++ " path "\n")))
 
 (defun sandbox-tools--copy-directories (root dirs)
@@ -376,6 +386,25 @@ Return (STATUS . OUTPUT) like `sandbox-tools--copy-files'."
                output))))
     (cons status (apply #'concat (nreverse output)))))
 
+(defun sandbox-tools--update-directory-metadata (root dirs)
+  "Copy metadata of selected DIRS under ROOT, parents first.
+The directories must already exist.  Return (STATUS . OUTPUT) like
+`sandbox-tools--copy-files'."
+  (let ((status 0)
+        output)
+    (dolist (dir (sort (copy-sequence dirs)
+                       (lambda (a b) (< (length a) (length b)))))
+      (condition-case err
+          (progn
+            (sandbox-tools--copy-directory-metadata root dir)
+            (push (concat "cd+++++++++ " dir "\n") output))
+        (error
+         (setq status 1)
+         (push (format "Failed to update directory %s: %s\n"
+                       dir (error-message-string err))
+               output))))
+    (cons status (apply #'concat (nreverse output)))))
+
 (defun sandbox-tools--copy-files (root files)
   "Copy FILES, relative paths, from ROOT's overlay upper dir to ROOT.
 Directories are created separately, without recursing into them.
@@ -389,18 +418,30 @@ Return (STATUS . OUTPUT)."
         dir-result
       (let ((list-file (make-temp-file "sandbox-tools-files")))
         (unwind-protect
-            (progn
-              (with-temp-file list-file
-                (set-buffer-multibyte nil)
-                (dolist (file files) (insert file "\0")))
-              (sandbox-tools--capture
-                (call-process "rsync" nil t nil
-                              "-aHi" "--no-r" "--no-implied-dirs"
-                              "--safe-links" "--from0"
-                              (concat "--files-from=" list-file)
-                              (file-name-as-directory
-                               (sandbox-tools--dir root "upper"))
-                              (file-name-as-directory root))))
+            (let ((file-result
+                   (progn
+                     (with-temp-file list-file
+                       (set-buffer-multibyte nil)
+                       (dolist (file files) (insert file "\0")))
+                     (sandbox-tools--capture
+                       (call-process "rsync" nil t nil
+                                     "-aHi" "--no-r" "--no-implied-dirs"
+                                     "--safe-links" "--from0"
+                                     (concat "--files-from=" list-file)
+                                     (file-name-as-directory
+                                      (sandbox-tools--dir root "upper"))
+                                     (file-name-as-directory root))))))
+              ;; Writing files updates their parent directories' mtimes, so
+              ;; restore the selected directory metadata afterwards.
+              (if (and (integerp (car file-result))
+                       (= (car file-result) 0))
+                  (let ((metadata-result
+                         (sandbox-tools--update-directory-metadata root dirs)))
+                    (if (and (integerp (car metadata-result))
+                             (= (car metadata-result) 0))
+                        file-result
+                      metadata-result))
+                file-result))
           (delete-file list-file))))))
 
 (defun sandbox-tools--delete-files (root files)

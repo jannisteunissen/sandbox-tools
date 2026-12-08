@@ -735,6 +735,30 @@ commands the user was asked to approve, both oldest first."
     (should (string-match-p "FAILED: late.dat looks binary"
                             (sandbox-tools-tests--read-file "late.dat")))))
 
+(ert-deftest sandbox-tools-test-apply-restores-directory-metadata ()
+  "Applying files does not leave stale directory mtimes in the overlay."
+  (sandbox-tools-tests--with-bwrap
+    (sandbox-tools-tests--write "keep.txt" "keep\n")
+    (sandbox-tools-tests--write ".hidden" "hidden\n")
+    (make-directory (expand-file-name "dir" root))
+    (sandbox-tools-tests--write "dir/file.txt" "file\n")
+    ;; Leave a hidden change unselected, so the overlay is retained and
+    ;; the summary can be checked again after applying the visible items.
+    (sandbox-tools-tests--run
+     (concat "touch -d '2001-01-01 00:00:00' dir; "
+             "echo more >> dir/file.txt; echo hidden >> .hidden"))
+    (let* ((summary (sandbox-tools--summary root))
+           (items (sandbox-tools--build-plan summary root)))
+      (should (member ".d..t...... dir/" summary))
+      (sandbox-tools--apply-plan root summary items)
+      (let ((remaining (sandbox-tools--summary root)))
+        (should (seq-some (lambda (line)
+                            (string-suffix-p " .hidden" line))
+                          remaining))
+        (should-not (seq-some (lambda (line)
+                                (string-suffix-p " dir/" line))
+                              remaining))))))
+
 (ert-deftest sandbox-tools-test-apply-deletions ()
   "Apply deletes files, empty directories and symlinks with odd names."
   (sandbox-tools-tests--with-bwrap
