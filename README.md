@@ -106,6 +106,11 @@ The following commands can be accessed through the `sandbox-tools-menu`:
 - `sandbox-tools-interrupt` kills running command processes for the current project
 - `sandbox-tools-command` run a custom command in the sandbox
 
+Changes are detected with `rsync`, so content edits, new or empty
+directories, file modes and symlinks are all listed.  Safe relative
+symlinks can be applied; absolute symlinks and symlinks that resolve
+outside the project are shown but are refused on apply.
+
 ## Configuration
 
 Options are in the `sandbox-tools` customization group.

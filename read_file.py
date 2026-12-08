@@ -31,6 +31,9 @@ with f:
             "(e.g. file, od -c | head)." % path)
     f.seek(0)
     for n, line in enumerate(f, 1):
+        if b"\0" in line:
+            die("read_file FAILED: %s looks binary; use run_command "
+                "(e.g. file, od -c | head)." % path)
         total = n
         if n < offset or why:
             continue
