@@ -5,7 +5,7 @@ Stdin: "NOLD NNEW\\n" followed by OLD and NEW, NOLD/NNEW being byte counts.
 """
 import sys, os, difflib
 
-def out(s): sys.stdout.write(s + "\n")
+def out(s): sys.stdout.buffer.write((s + "\n").encode("utf-8", "surrogateescape"))
 def die(s): out(s); sys.exit(1)
 
 # --- Input -------------------------------------------------------------------
@@ -19,9 +19,9 @@ d = lambda b: b.decode("utf-8", "surrogateescape")
 old, new = d(rest[:n_old]), d(rest[n_old:n_old + n_new])
 
 if not old:
-    die("edit_file FAILED: `old' is empty; use write_file to create a file.")
+    die("edit_file FAILED: `old' is empty; create the file with run_command.")
 if not os.path.isfile(path):
-    die("edit_file FAILED: %s does not exist; use write_file to create it." % path)
+    die("edit_file FAILED: %s does not exist; create it with run_command." % path)
 with open(path, "r", encoding="utf-8", errors="surrogateescape", newline="") as f:
     src = f.read()
 
@@ -41,17 +41,12 @@ def indent(l): return l[:len(l) - len(l.lstrip())]
 def common(ls): return os.path.commonprefix([indent(l) for l in ls if l.strip()])
 
 def finish(res, n, how):
-    """Write the result, report success and show a (truncated) diff."""
+    """Write the result and report success."""
     if res == src:
         die("edit_file: nothing to do — `new' is identical to `old'.")
     with open(path, "w", encoding="utf-8", errors="surrogateescape", newline="") as f:
         f.write(res.replace("\n", "\r\n") if crlf else res)
-    diff = list(difflib.unified_diff(SL, res.split("\n"),
-                                     "a/" + path, "b/" + path, lineterm="", n=2))
-    if len(diff) > 80:
-        diff = diff[:80] + ["...(diff truncated)..."]
     out("edit_file OK: %s, %d replacement(s) [%s]" % (path, n, how))
-    out("\n".join(diff))
     sys.exit(0)
 
 # --- 1. Exact substring match ------------------------------------------------

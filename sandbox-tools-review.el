@@ -7,34 +7,24 @@
 ;;; Commentary:
 
 ;; Commands to show, apply and discard what sandboxed commands wrote to
-;; the project overlay, plus status, interrupt and a menu.
+;; the project overlay, plus status and a menu.
 
 ;;; Code:
 
 (require 'sandbox-tools)
 (require 'tabulated-list)
-(require 'transient)
 
-(defcustom sandbox-tools-review-exclude '(".git")
-  "Directory names left out of the *sandbox diff* patch text.
-Changes under them are still listed and can be applied."
-  :type '(repeat string)
-  :group 'sandbox-tools)
+(defvar sandbox-tools--review-exclude '(".git")
+  "Directory names left out of the diff and the apply plan.")
 
-(defcustom sandbox-tools-diff-max-file-size (* 1024 1024)
-  "Files larger than this many bytes are listed but not diffed."
-  :type 'integer
-  :group 'sandbox-tools)
+(defvar sandbox-tools--diff-max-file-size (* 1024 1024)
+  "Files larger than this many bytes are listed but not diffed.")
 
-(defcustom sandbox-tools-diff-max-output (* 20 1024 1024)
-  "Truncate the *sandbox diff* patch text after this many bytes."
-  :type 'integer
-  :group 'sandbox-tools)
+(defvar sandbox-tools--diff-max-output (* 20 1024 1024)
+  "Truncate the *sandbox diff* patch text after this many bytes.")
 
-(defcustom sandbox-tools-diff-font-lock-size (* 2 1024 1024)
-  "Disable `diff-mode' font-lock and refinement above this buffer size."
-  :type 'integer
-  :group 'sandbox-tools)
+(defvar sandbox-tools--diff-font-lock-size (* 2 1024 1024)
+  "Disable `diff-mode' font-lock and refinement above this buffer size.")
 
 ;;;; Helpers
 
@@ -132,42 +122,55 @@ Return nil if LINE names no path."
    ((string-match "\\`[<>ch.*][fdLDS][^ ]* \\(.+\\)\\'" line)
     (cons (match-string 1 line) 'change))))
 
-(defun sandbox-tools--hidden-p (path)
-  "Non-nil if some component of relative PATH starts with a dot."
-  (seq-some (lambda (part) (string-prefix-p "." part))
+(defun sandbox-tools--excluded-p (path)
+  "Non-nil if relative PATH has a component in `sandbox-tools--review-exclude'."
+  (seq-some (lambda (part) (member part sandbox-tools--review-exclude))
             (split-string path "/" t)))
+
+(defun sandbox-tools--host-regular-file-p (root path)
+  "Non-nil if relative PATH under ROOT is a regular file, not a symlink."
+  (let ((abs (expand-file-name path root)))
+    (and (not (file-symlink-p abs))
+         (file-regular-p abs))))
 
 ;;;; Diff
 
 (defun sandbox-tools--summary (root)
-  "Return rsync's list of changes for ROOT as itemized line strings.
-This shows changes `diff' cannot, such as empty files, modes and
-deletions.  Lines for hidden paths are moved to the end."
+  "Return regular-file changes for ROOT as rsync itemized lines.
+Mode changes, symlinks, special files and directory changes are ignored,
+as are excluded paths."
   (pcase-let ((`(,status . ,output)
                (sandbox-tools--capture
                  (sandbox-tools--review root
-                                        "rsync" "-ni" "-aH" "--delete" "--safe-links"
+                                        "rsync" "-ni" "-rltH" "--no-links" "--delete"
                                         "/merged/" "/real/"))))
     (unless (sandbox-tools--exit-ok-p status)
       (error "Failed to summarize sandbox changes: %s"
              (sandbox-tools--status-desc status)))
-    (let* ((lines (seq-filter
-                   (lambda (line)
-                     ;; A leading "." means only attributes changed.
-                     (let ((path (car (sandbox-tools--item line))))
-                       (and path
-                            (not (equal path "./"))
-                            (not (string-prefix-p "." line)))))
-                   (split-string output "\n" t "[ \t\r]+")))
-           (hidden (lambda (line)
-                     (sandbox-tools--hidden-p (car (sandbox-tools--item line))))))
-      (append (seq-remove hidden lines) (seq-filter hidden lines)))))
+    (seq-filter
+     (lambda (line)
+       (pcase (sandbox-tools--item line)
+         (`(,path . delete)
+          (and (not (equal path "./"))
+               (not (string-suffix-p "/" path))
+               (not (sandbox-tools--excluded-p path))
+               (sandbox-tools--host-regular-file-p root path)))
+         (`(,path . change)
+          (and (not (equal path "./"))
+               (not (string-suffix-p "/" path))
+               ;; A leading "." means only attributes changed.
+               (not (string-prefix-p "." line))
+               (not (sandbox-tools--excluded-p path))))
+         (_ nil)))
+     (split-string output "\n" t "[ \t\r]+"))))
 
 (defconst sandbox-tools--diff-script "
 max=$1; limit=$2
+is_regular() { [ -f \"$1\" ] && [ ! -L \"$1\" ]; }
 while IFS= read -r f; do
   r=/real/$f; m=/merged/$f
-  { [ -d \"$m\" ] || [ -d \"$r\" ]; } && continue
+  if [ -e \"$r\" ] || [ -L \"$r\" ]; then is_regular \"$r\" || continue; fi
+  if [ -e \"$m\" ] || [ -L \"$m\" ]; then is_regular \"$m\" || continue; fi
   s=$(stat -c %s -- \"$m\" 2>/dev/null || echo 0)
   t=$(stat -c %s -- \"$r\" 2>/dev/null || echo 0)
   if [ \"$s\" -gt \"$max\" ] || [ \"$t\" -gt \"$max\" ]; then
@@ -181,12 +184,8 @@ done | head -c \"$limit\"
 Its two arguments are the per-file and total size limits.")
 
 (defun sandbox-tools--diff-paths (summary)
-  "Relative paths named by SUMMARY, minus `sandbox-tools-review-exclude'."
-  (seq-remove
-   (lambda (path)
-     (seq-some (lambda (part) (member part sandbox-tools-review-exclude))
-               (split-string path "/" t)))
-   (mapcar (lambda (line) (car (sandbox-tools--item line))) summary)))
+  "Relative paths named by SUMMARY."
+  (mapcar (lambda (line) (car (sandbox-tools--item line))) summary))
 
 (defun sandbox-tools--insert-diff (root summary)
   "Insert a size-limited unified diff of the files in SUMMARY at point."
@@ -202,10 +201,10 @@ Its two arguments are the per-file and total size limits.")
               (sandbox-tools--review-with-input
                root list-file
                "sh" "-c" sandbox-tools--diff-script "sh"
-               (number-to-string sandbox-tools-diff-max-file-size)
-               (number-to-string sandbox-tools-diff-max-output)))
+               (number-to-string sandbox-tools--diff-max-file-size)
+               (number-to-string sandbox-tools--diff-max-output)))
           (delete-file list-file)))
-      (when (>= (buffer-size) sandbox-tools-diff-max-output)
+      (when (>= (buffer-size) sandbox-tools--diff-max-output)
         (insert "\n# ... diff truncated\n")))))
 
 (defvar-keymap sandbox-tools-diff-mode-map
@@ -231,7 +230,7 @@ Return non-nil if there are changes."
       (unless changed
         (insert "No sandbox changes.\n"))
       (diff-mode)
-      (when (> (buffer-size) sandbox-tools-diff-font-lock-size)
+      (when (> (buffer-size) sandbox-tools--diff-font-lock-size)
         (setq-local diff-refine nil
                     diff-font-lock-syntax nil)
         (font-lock-mode -1))
@@ -239,7 +238,11 @@ Return non-nil if there are changes."
                                            (current-local-map)))
       (setq header-line-format
             (substitute-command-keys
-             "\\<sandbox-tools-diff-mode-map>\\[quit-window] quit"))
+             (if summary
+                 (format "%d change%s  \\[quit-window] quit"
+                         (length summary)
+                         (if (= (length summary) 1) "" "s"))
+               "No changes  \\[quit-window] quit")))
       (setq buffer-read-only t)
       (goto-char (point-min))
       changed)))
@@ -257,23 +260,17 @@ Return non-nil if there are changes."
 
 (cl-defstruct (sandbox-tools-item (:constructor sandbox-tools-item--make))
   "One change that can be applied."
-  path       ; relative path, ending in "/" for directories
+  path       ; relative path of a regular file
   kind       ; `change' or `delete'
-  hidden     ; non-nil for paths like .git/...
   selected)  ; non-nil if the user chose to apply it
 
 (defun sandbox-tools--build-plan (summary)
-  "Turn SUMMARY, a list of rsync -i lines, into `sandbox-tools-item's.
-Changed directories are left out, since copying their files creates them.
-Hidden paths start out unselected."
+  "Turn SUMMARY, a list of rsync -i lines, into `sandbox-tools-item's."
   (let (items)
     (pcase-dolist (`(,path . ,kind)
                    (delq nil (mapcar #'sandbox-tools--item summary)))
-      (unless (and (eq kind 'change) (string-suffix-p "/" path))
-        (let ((hidden (sandbox-tools--hidden-p path)))
-          (push (sandbox-tools-item--make :path path :kind kind
-                                          :hidden hidden :selected (not hidden))
-                items))))
+      (push (sandbox-tools-item--make :path path :kind kind :selected t)
+            items))
     (nreverse items)))
 
 (defun sandbox-tools--selected-paths (items kind)
@@ -400,25 +397,17 @@ is applied the overlay is discarded; otherwise it is kept."
 
 ;;;; Selection buffer
 
-(defface sandbox-tools-hidden '((t :inherit shadow :slant italic))
-  "Face for hidden paths in *sandbox apply*."
-  :group 'sandbox-tools)
-
 (defvar-local sandbox-tools--sel-items nil "Items shown in *sandbox apply*.")
 (defvar-local sandbox-tools--sel-root nil "Project root for *sandbox apply*.")
 (defvar-local sandbox-tools--sel-summary nil "Summary for *sandbox apply*.")
 
 (defconst sandbox-tools-select-keys
-  '(("SPC"     sandbox-tools-select-toggle       "toggle")
-    ("a"       sandbox-tools-select-all          "all")
-    ("N"       sandbox-tools-select-none         "none")
-    ("m"       sandbox-tools-select-mark-region   "mark region")
-    ("u"       sandbox-tools-select-unmark-region "unmark region")
-    ("t"       sandbox-tools-select-toggle-region "toggle region")
-    ("C-c C-c" sandbox-tools-select-confirm      "apply")
-    ("C-c C-k" sandbox-tools-select-abort        "abort")
-    ("q"       sandbox-tools-select-abort        nil))
-  "Keys of *sandbox apply* as (KEY COMMAND HINT); a nil HINT is not shown.")
+  '(("SPC"     sandbox-tools-select-toggle  "toggle")
+    ("a"       sandbox-tools-select-all     "all")
+    ("N"       sandbox-tools-select-none    "none")
+    ("C-c C-c" sandbox-tools-select-confirm "apply")
+    ("q"       sandbox-tools-select-abort   "abort"))
+  "Keys of *sandbox apply* as (KEY COMMAND HINT).")
 
 (defvar sandbox-tools-select-mode-map
   (let ((map (make-sparse-keymap)))
@@ -427,37 +416,32 @@ is applied the overlay is discarded; otherwise it is kept."
     map)
   "Keymap for `sandbox-tools-select-mode'.")
 
+(defun sandbox-tools--sel-hints ()
+  "Return a header-line string describing the selection keys."
+  (mapconcat (pcase-lambda (`(,key ,_ ,hint))
+               (concat (propertize key 'face 'help-key-binding) " " hint))
+             sandbox-tools-select-keys "  "))
+
 (define-derived-mode sandbox-tools-select-mode tabulated-list-mode "SandboxSelect"
   "Choose which sandbox changes to apply."
   (setq tabulated-list-format [("" 3 nil) ("Kind" 8 nil) ("Path" 0 nil)]
         tabulated-list-padding 1)
   (add-hook 'tabulated-list-revert-hook #'sandbox-tools--sel-refresh nil t)
-  (tabulated-list-init-header))
-
-(defun sandbox-tools--sel-hints-row ()
-  "A table row listing the main keys.  Its id is `hints'."
-  (list 'hints
-        (vector "" ""
-                (mapconcat (pcase-lambda (`(,key ,_ ,hint))
-                             (concat (propertize key 'face 'help-key-binding) " " hint))
-                           (seq-filter #'caddr sandbox-tools-select-keys)
-                           "  "))))
+  (tabulated-list-init-header)
+  (setq header-line-format
+        (append header-line-format (list "   " (sandbox-tools--sel-hints)))))
 
 (defun sandbox-tools--sel-item-row (item)
   "Table row for ITEM.  Its id is ITEM itself."
-  (let ((face (if (sandbox-tools-item-hidden item) 'sandbox-tools-hidden 'default)))
-    (list item
-          (vector (if (sandbox-tools-item-selected item) "[x]" "[ ]")
-                  (propertize (symbol-name (sandbox-tools-item-kind item)) 'face face)
-                  (propertize (sandbox-tools-item-path item) 'face face)))))
+  (list item
+        (vector (if (sandbox-tools-item-selected item) "[x]" "[ ]")
+                (symbol-name (sandbox-tools-item-kind item))
+                (sandbox-tools-item-path item))))
 
 (defun sandbox-tools--sel-refresh ()
-  "Redraw *sandbox apply*: key hints, visible rows, then hidden rows."
-  (let ((visible (seq-remove #'sandbox-tools-item-hidden sandbox-tools--sel-items))
-        (hidden  (seq-filter #'sandbox-tools-item-hidden sandbox-tools--sel-items)))
-    (setq tabulated-list-entries
-          (cons (sandbox-tools--sel-hints-row)
-                (mapcar #'sandbox-tools--sel-item-row (append visible hidden)))))
+  "Redraw *sandbox apply*."
+  (setq tabulated-list-entries
+        (mapcar #'sandbox-tools--sel-item-row sandbox-tools--sel-items))
   (tabulated-list-print t))
 
 (defun sandbox-tools--sel-set (items value)
@@ -467,12 +451,14 @@ is applied the overlay is discarded; otherwise it is kept."
   (sandbox-tools--sel-refresh))
 
 (defun sandbox-tools-select-toggle ()
-  "Toggle the item at point."
+  "Toggle the item at point, or every item in the active region."
   (interactive)
-  (let ((id (tabulated-list-get-id)))
-    (unless (sandbox-tools-item-p id)
-      (user-error "Not on a change row"))
-    (sandbox-tools--sel-set (list id) (not (sandbox-tools-item-selected id)))))
+  (if (use-region-p)
+      (sandbox-tools--sel-region-update #'not)
+    (let ((id (tabulated-list-get-id)))
+      (unless (sandbox-tools-item-p id)
+        (user-error "Not on a change row"))
+      (sandbox-tools--sel-set (list id) (not (sandbox-tools-item-selected id))))))
 
 (defun sandbox-tools-select-all ()
   "Select every item."
@@ -511,21 +497,6 @@ is applied the overlay is discarded; otherwise it is kept."
     (deactivate-mark)
     (sandbox-tools--sel-refresh)))
 
-(defun sandbox-tools-select-mark-region ()
-  "Select every change row in the active region."
-  (interactive)
-  (sandbox-tools--sel-region-update (lambda (_) t)))
-
-(defun sandbox-tools-select-unmark-region ()
-  "Deselect every change row in the active region."
-  (interactive)
-  (sandbox-tools--sel-region-update (lambda (_) nil)))
-
-(defun sandbox-tools-select-toggle-region ()
-  "Invert selection for every change row in the active region."
-  (interactive)
-  (sandbox-tools--sel-region-update #'not))
-
 (defun sandbox-tools-select-confirm ()
   "Apply the selected items."
   (interactive)
@@ -552,7 +523,7 @@ is applied the overlay is discarded; otherwise it is kept."
         sandbox-tools--sel-items items)
   (sandbox-tools--sel-refresh))
 
-;;;; Reset, interrupt, status, command
+;;;; Reset, status, command
 
 (defun sandbox-tools--delete-tree (dir)
   "Delete DIR recursively, even the unreadable dirs overlayfs creates."
@@ -591,12 +562,6 @@ can contain installed software, caches and command output."
                  (if remove-runtime "removed" "preserved"))))))
 
 ;;;###autoload
-(defun sandbox-tools-interrupt ()
-  "Cancel queued and running sandbox commands for the current project."
-  (interactive)
-  (call-interactively #'sandbox-tools-cancel))
-
-;;;###autoload
 (defun sandbox-tools-status ()
   "Say whether the current project has sandbox changes or a running command."
   (interactive)
@@ -611,25 +576,21 @@ can contain installed software, caches and command output."
                  ", command running" ""))))
 
 ;;;###autoload
-(defun sandbox-tools-command (command)
-  "Run shell COMMAND in the current project's sandbox and show its output."
-  (interactive "sSandbox command: ")
+(defun sandbox-tools-command (command &optional network)
+  "Run shell COMMAND in the current project's sandbox and show its output.
+With a prefix argument, enable the filtering network proxy."
+  (interactive "sSandbox command: \nP")
   (sandbox-tools--run (lambda (result)
                         (sandbox-tools--display "*sandbox command*" result))
-                      command))
+                      command (and network t)))
 
-;;;###autoload (autoload 'sandbox-tools-menu "sandbox-tools-review" nil t)
-(transient-define-prefix sandbox-tools-menu ()
-  "Sandbox commands."
-  [["Review"
-    ("d" "Show diff" sandbox-tools-diff)
-    ("s" "Status"    sandbox-tools-status)]
-   ["Run"
-    ("!" "Command"   sandbox-tools-command)
-    ("k" "Interrupt" sandbox-tools-interrupt)]
-   ["Finalize"
-    ("a" "Apply changes"   sandbox-tools-apply)
-    ("r" "Discard changes" sandbox-tools-reset)]])
+(defvar-keymap sandbox-tools-menu
+  :doc "Keymap for sandbox-tools commands."
+  "d" #'sandbox-tools-diff
+  "a" #'sandbox-tools-apply
+  "r" #'sandbox-tools-reset
+  "!" #'sandbox-tools-command
+  "w" #'sandbox-tools-edit-network-whitelist)
 
 (provide 'sandbox-tools-review)
 ;;; sandbox-tools-review.el ends here

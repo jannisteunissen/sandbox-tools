@@ -93,7 +93,7 @@ Binds `root' to the project root (a truename, with trailing slash)."
       (should (file-directory-p upper)))))
 
 (ert-deftest sandbox-tools-test-env-args ()
-  (let ((sandbox-tools-env '(("FOO" . "bar")))
+  (let ((sandbox-tools--env '(("FOO" . "bar")))
         (sandbox-tools-preserve-env '("EMACS_SANDBOX_TEST_SET"
                                       "EMACS_SANDBOX_TEST_UNSET"))
         (process-environment (cons "EMACS_SANDBOX_TEST_SET=1"
@@ -111,10 +111,134 @@ Binds `root' to the project root (a truename, with trailing slash)."
       (should (equal (cadr (member "--overlay-src" args))
                      (directory-file-name root)))
       (should (equal (cadr (member "--chdir" args)) sandbox-tools--workdir)))
-    (should (member "--share-net" (sandbox-tools--bind-args root t)))
+    ;; Network access mounts a proxy socket and sets proxy variables; it
+    ;; never shares the host network namespace.
+    (let ((args (sandbox-tools--bind-args
+                 root '(:socket "/tmp/proxy.sock"
+                        :helper "/tmp/netproxy.py"))))
+      (should-not (member "--share-net" args))
+      (should (member "--bind" args))
+      (should (member "http://127.0.0.1:3128" args))
+      (should (member "HTTPS_PROXY" args))
+      (should (member "no_proxy" args)))
     ;; Cache binds overlapping the project are refused.
     (let ((sandbox-tools-cache-binds `((,root . "/cache"))))
       (should-error (sandbox-tools--bind-args root nil) :type 'user-error))))
+
+(ert-deftest sandbox-tools-test-network-whitelist-parse ()
+  (should (equal (sandbox-tools--normalize-domain-entry "Example.COM." t)
+                 "example.com"))
+  (should (equal (sandbox-tools--normalize-domain-entry
+                  "https://pypi.org/simple/" t)
+                 "pypi.org"))
+  (should (equal (sandbox-tools--normalize-domain-entry "gitlab.com:443" t)
+                 "gitlab.com:443"))
+  (should (equal (sandbox-tools--normalize-domain-entry "*.example.com" t)
+                 "*.example.com"))
+  (should-error (sandbox-tools--normalize-domain-entry "127.0.0.1" t)
+                :type 'user-error)
+  (should-error (sandbox-tools--normalize-domain-entry "foo bar" t)
+                :type 'user-error)
+  (should-error (sandbox-tools--normalize-domain-entry "*.com" t)
+                :type 'user-error)
+  (should-error (sandbox-tools--normalize-domain-entry "example.com:0" t)
+                :type 'user-error)
+  (should (sandbox-tools--network-domain-match-p
+           "a.b.example.com" 443 "*.example.com"))
+  (should-not (sandbox-tools--network-domain-match-p
+               "example.com" 443 "*.example.com"))
+  (should-not (sandbox-tools--network-domain-match-p
+               "badexample.com" 443 "*.example.com"))
+  (should (sandbox-tools--network-domain-match-p "pypi.org" 443 "pypi.org"))
+  (should (sandbox-tools--network-domain-match-p "pypi.org" 80 "pypi.org"))
+  (should-not (sandbox-tools--network-domain-match-p "pypi.org" 22 "pypi.org"))
+  (should (sandbox-tools--network-domain-match-p
+           "pypi.org" 8443 "pypi.org:8443")))
+
+(ert-deftest sandbox-tools-test-netproxy-policy ()
+  "The Python helper's rule parsing and private-address checks agree."
+  (skip-unless (executable-find "python3"))
+  (let* ((helper (sandbox-tools--netproxy-file))
+         (script (concat
+                  "import importlib.util, sys\n"
+                  "spec = importlib.util.spec_from_file_location('np', sys.argv[1])\n"
+                  "np = importlib.util.module_from_spec(spec); spec.loader.exec_module(np)\n"
+                  "assert np.normalize_rule('https://pypi.org/simple/') == ('pypi.org', False, None)\n"
+                  "assert np.normalize_rule('*.example.com:8443') == ('example.com', True, 8443)\n"
+                  "rule = np.normalize_rule('*.example.com')\n"
+                  "assert np.rule_matches(rule, 'a.example.com', 443)\n"
+                  "assert not np.rule_matches(rule, 'example.com', 443)\n"
+                  "assert not np.rule_matches(rule, 'badexample.com', 443)\n"
+                  "assert np.blocked_ip_reason('127.0.0.1')\n"
+                  "assert np.blocked_ip_reason('10.0.0.1')\n"
+                  "assert np.blocked_ip_reason('169.254.169.254')\n"
+                  "assert np.blocked_ip_reason('::1')\n"
+                  "assert np.blocked_ip_reason('100.64.0.1')\n"
+                  "assert not np.blocked_ip_reason('8.8.8.8')\n"
+                  "assert np.blocked_name_reason('localhost')\n"
+                  "assert np.blocked_name_reason('127.0.0.1')\n"
+                  "assert not np.blocked_name_reason('pypi.org')\n"
+                  "try:\n"
+                  "    np.parse_proxy_request('http://example.com:0/', [], 'GET')\n"
+                  "    raise AssertionError('port 0 accepted')\n"
+                  "except np.ProxyError as exc:\n"
+                  "    assert exc.status == 400\n"
+                  "try:\n"
+                  "    np.normalize_rule('\\uff11.\\uff12.\\uff13.\\uff14')\n"
+                  "    raise AssertionError('unicode IP rule accepted')\n"
+                  "except ValueError:\n"
+                  "    pass\n"
+                  "np.resolve_vetted = lambda host, port: []\n"
+                  "policy = np.Policy([('bar.local', True, None)])\n"
+                  "try:\n"
+                  "    policy.authorize('x.bar\\u3002local', 443)\n"
+                  "    raise AssertionError('IDNA local hostname accepted')\n"
+                  "except np.ProxyError as exc:\n"
+                  "    assert exc.status == 403 and 'local hostname' in exc.detail\n"))
+         (process-environment
+          (cons "PYTHONDONTWRITEBYTECODE=1" process-environment)))
+    (should (file-exists-p helper))
+    (should (eq 0 (call-process "python3" nil nil nil "-c" script helper)))))
+
+(ert-deftest sandbox-tools-test-network-prepare ()
+  (sandbox-tools-tests--with-project
+    (let ((sandbox-tools-network-whitelist nil))
+      (should-not (sandbox-tools--network-prepare root "cmd" nil))
+      (should (eq (sandbox-tools--network-prepare root "cmd" t) t))
+      ;; A project whitelist entry covers standard web ports.
+      (with-temp-file (expand-file-name ".sandbox-whitelist" root)
+        (insert "# comment\nexample.com\n"))
+      (cl-letf (((symbol-function 'y-or-n-p)
+                 (lambda (&rest _) (error "should not prompt"))))
+        (should (eq (sandbox-tools--network-prepare
+                     root "cmd" '("example.com"))
+                    t)))
+      ;; Declared domains outside the whitelist are approved per command.
+      (cl-letf (((symbol-function 'y-or-n-p)
+                 (lambda (prompt)
+                   (should (string-match-p "pypi.org" prompt))
+                   t)))
+        (should (equal (sandbox-tools--network-prepare
+                        root "cmd" '("pypi.org:443"))
+                       '("pypi.org:443"))))
+      ;; A denial stops the command.
+      (cl-letf (((symbol-function 'y-or-n-p) (lambda (&rest _) nil)))
+        (should-error (sandbox-tools--network-prepare root "cmd" '("pypi.org"))
+                      :type 'user-error))
+      ;; Approvals are not written to the project whitelist.
+      (should (equal (sandbox-tools--network-read-project-whitelist root)
+                     '("example.com")))
+      ;; Local hostnames, IP literals and malformed requests are refused.
+      (cl-letf (((symbol-function 'y-or-n-p)
+                 (lambda (&rest _) (error "should not prompt"))))
+        (should-error (sandbox-tools--network-prepare root "cmd" '("localhost"))
+                      :type 'user-error)
+        (should-error (sandbox-tools--network-prepare root "cmd" '("10.0.0.1"))
+                      :type 'user-error)
+        (should-error (sandbox-tools--network-prepare root "cmd" 42)
+                      :type 'user-error)
+        (should-error (sandbox-tools--network-prepare root "cmd" "pypi.org")
+                      :type 'user-error)))))
 
 ;;;; Tests that run bwrap
 ;;
@@ -223,22 +347,6 @@ Waits at most WAIT seconds (default 30); returns nil on timeout."
       (should (string-match-p "4900 bytes elided" result))
       (should (< (length result) 400)))))
 
-(defun sandbox-tools--run (callback command &optional network stdin max-output)
-  "Run COMMAND in a fresh sandbox and call CALLBACK with the result text.
-NETWORK non-nil shares the host network.  STDIN, if non-nil, is a
-string sent to the command's standard input.  MAX-OUTPUT, if non-nil,
-overrides `sandbox-tools-max-output' for this command.  Commands for
-the same project are queued and run one at a time, in order.
-CALLBACK is called exactly once."
-  (condition-case err
-      (let ((root (sandbox-tools-root)))
-        (sandbox-tools--check-programs "bwrap")
-        (setf (gethash root sandbox-tools--queue)
-              (nconc (gethash root sandbox-tools--queue)
-                     (list (list callback command network stdin max-output))))
-        (sandbox-tools--next root))
-    (error (sandbox-tools--safe-call callback (error-message-string err)))))
-
 (ert-deftest sandbox-tools-test-run-queue ()
   "Commands for the same project are queued and run in order."
   (sandbox-tools-tests--with-bwrap
@@ -263,7 +371,7 @@ CALLBACK is called exactly once."
   "Truncated outputs are spilled to /tmp and only the newest are kept."
   (sandbox-tools-tests--with-bwrap
     (let* ((sandbox-tools-max-output 20)
-           (sandbox-tools-keep-spills 3)
+           (sandbox-tools--keep-spills 3)
            (tmp (sandbox-tools--dir root "tmp"))
            (spills (lambda () (directory-files tmp nil "\\`out\\.")))
            last spill)
@@ -276,7 +384,7 @@ CALLBACK is called exactly once."
       (should (string-match "full output at /tmp/\\(out\\.[0-9]+\\)" last))
       (setq spill (match-string 1 last))
       (let ((files (funcall spills)))
-        (should (= (length files) sandbox-tools-keep-spills))
+        (should (= (length files) sandbox-tools--keep-spills))
         ;; The newest spill, referenced in the last result, is kept intact.
         (should (member spill files))
         (should (equal (with-temp-buffer
@@ -286,7 +394,7 @@ CALLBACK is called exactly once."
                                   (number-sequence 1 100) "\n" )
                                "\n")))))))
 
-;;;; read_file tool
+;;;; edit_file tool
 
 (defun sandbox-tools-tests--write (file contents)
   "Write CONTENTS to FILE (relative to `default-directory') verbatim."
@@ -294,99 +402,6 @@ CALLBACK is called exactly once."
     (with-temp-file (expand-file-name file)
       (set-buffer-multibyte nil)
       (insert contents))))
-
-(defun sandbox-tools-tests--read-file (path &optional offset limit wait)
-  "Call the read_file tool with PATH, OFFSET and LIMIT; return its result.
-Waits at most WAIT seconds (default 30); returns nil on timeout."
-  (let* ((result nil)
-         (done nil)
-         (fn (gptel-tool-function (gptel-get-tool '("sandbox" "read_file"))))
-         (deadline (+ (float-time) (or wait 30))))
-    (funcall fn (lambda (text) (setq result text done t)) path offset limit)
-    (while (and (not done) (< (float-time) deadline))
-      (accept-process-output nil 0.1))
-    result))
-
-(defmacro sandbox-tools-tests--with-read-file (&rest body)
-  "Like `sandbox-tools-tests--with-bwrap', but also require python3."
-  (declare (indent 0) (debug t))
-  `(progn
-     (skip-unless (executable-find "python3"))
-     (sandbox-tools-tests--with-bwrap ,@body)))
-
-(ert-deftest sandbox-tools-test-read-file-basic ()
-  (sandbox-tools-tests--with-read-file
-    (sandbox-tools-tests--write "f.txt" "l1\nl2\nl3\n")
-    (should (equal (sandbox-tools-tests--read-file "f.txt")
-                   "exit 0\nf.txt: lines 1-3 of 3\nl1\nl2\nl3\n"))
-    ;; A missing final newline is added.
-    (sandbox-tools-tests--write "g.txt" "a\nb")
-    (should (equal (sandbox-tools-tests--read-file "g.txt")
-                   "exit 0\ng.txt: lines 1-2 of 2\na\nb\n"))
-    (sandbox-tools-tests--write "empty.txt" "")
-    (should (equal (sandbox-tools-tests--read-file "empty.txt")
-                   "exit 0\nempty.txt: empty file\n"))))
-
-(ert-deftest sandbox-tools-test-read-file-offset-limit ()
-  (sandbox-tools-tests--with-read-file
-    (sandbox-tools-tests--write "f.txt" "l1\nl2\nl3\n")
-    (let ((result (sandbox-tools-tests--read-file "f.txt" 2 1)))
-      (should (string-prefix-p "exit 0\nf.txt: lines 2-2 of 3\nl2\n" result))
-      (should (string-match-p "stopped at line limit; 1 more lines" result))
-      (should (string-match-p "offset=3" result)))
-    ;; Reading to the end gives no continuation note.
-    (should (equal (sandbox-tools-tests--read-file "f.txt" 3)
-                   "exit 0\nf.txt: lines 3-3 of 3\nl3\n"))
-    (should (equal (sandbox-tools-tests--read-file "f.txt" 9)
-                   (concat "exit 1\nread_file FAILED: offset 9 is past "
-                           "the end (f.txt has 3 lines).\n")))))
-
-(ert-deftest sandbox-tools-test-read-file-byte-limit ()
-  (sandbox-tools-tests--with-read-file
-    (let ((sandbox-tools-max-read-output 10))
-      ;; Cut at a line boundary.
-      (sandbox-tools-tests--write "f.txt" "12345\n12345\n12345\n")
-      (let ((result (sandbox-tools-tests--read-file "f.txt")))
-        (should (string-prefix-p "exit 0\nf.txt: lines 1-1 of 3\n12345\n"
-                                 result))
-        (should (string-match-p "stopped at byte limit; 2 more lines" result))
-        (should (string-match-p "offset=2" result)))
-      ;; A single overlong line is cut inside the line.
-      (sandbox-tools-tests--write "long.txt" "abcdefghijklmnop\n")
-      (let ((result (sandbox-tools-tests--read-file "long.txt")))
-        (should (string-prefix-p
-                 "exit 0\nlong.txt: lines 1-1 of 1\nabcdefghij\n" result))
-        (should (string-match-p
-                 "line 1 is 17 bytes; only the first 10 are shown" result))
-        (should-not (string-match-p "stopped at" result))))))
-
-(ert-deftest sandbox-tools-test-read-file-errors ()
-  (sandbox-tools-tests--with-read-file
-    (should (equal (sandbox-tools-tests--read-file "nope.txt")
-                   "exit 1\nread_file FAILED: nope.txt does not exist.\n"))
-    (make-directory (expand-file-name "sub" root))
-    (should (string-match-p "FAILED: sub is a directory"
-                            (sandbox-tools-tests--read-file "sub")))
-    (sandbox-tools-tests--write "bin.dat" "ab\0cd\n")
-    (should (string-match-p "FAILED: bin.dat looks binary"
-                            (sandbox-tools-tests--read-file "bin.dat")))
-    ;; Bad paths are rejected before anything runs, but still reported
-    ;; through the callback.
-    (dolist (path '("../x" "/etc/passwd" ""))
-      (let ((result (sandbox-tools-tests--read-file path)))
-        (should (stringp result))
-        (should-not (string-prefix-p "exit 0" result))))))
-
-(ert-deftest sandbox-tools-test-read-file-sees-overlay ()
-  "read_file sees files written by earlier sandbox commands."
-  (sandbox-tools-tests--with-read-file
-    (should (equal (sandbox-tools-tests--run "echo made > new.txt")
-                   "exit 0\n"))
-    (should-not (file-exists-p (expand-file-name "new.txt" root)))
-    (should (equal (sandbox-tools-tests--read-file "new.txt")
-                   "exit 0\nnew.txt: lines 1-1 of 1\nmade\n"))))
-
-;;;; edit_file tool
 
 (defun sandbox-tools-tests--call-tool (name args &optional wait)
   "Call the sandbox tool NAME with ARGS; return the callback's result.
@@ -422,14 +437,8 @@ Waits at most WAIT seconds (default 30); returns nil on timeout."
 (ert-deftest sandbox-tools-test-edit-file-exact ()
   (sandbox-tools-tests--with-edit-file
     (sandbox-tools-tests--write "f.txt" "a\nb\nc\n")
-    (let ((result (sandbox-tools-tests--edit "f.txt" "b\n" "B\n")))
-      (should (string-prefix-p
-               "exit 0\nedit_file OK: f.txt, 1 replacement(s) [exact]\n"
-               result))
-      (should (string-match-p "^--- a/f.txt$" result))
-      (should (string-match-p "^\\+\\+\\+ b/f.txt$" result))
-      (should (string-match-p "^-b$" result))
-      (should (string-match-p "^\\+B$" result)))
+    (should (equal (sandbox-tools-tests--edit "f.txt" "b\n" "B\n")
+                   "exit 0\nedit_file OK: f.txt, 1 replacement(s) [exact]\n"))
     (should (equal (sandbox-tools-tests--upper "f.txt") "a\nB\nc\n"))
     ;; The host file is untouched.
     (should (equal (with-temp-buffer
@@ -506,7 +515,7 @@ Waits at most WAIT seconds (default 30); returns nil on timeout."
   (sandbox-tools-tests--with-edit-file
     (sandbox-tools-tests--write "f.txt" "hello world\nsecond line\n")
     (should (string-match-p
-             "exit 1\nedit_file FAILED: nope.txt does not exist; use write_file"
+             "exit 1\nedit_file FAILED: nope.txt does not exist; create it with run_command"
              (sandbox-tools-tests--edit "nope.txt" "a" "b")))
     (should (string-match-p
              "nothing to do"
@@ -536,6 +545,56 @@ Waits at most WAIT seconds (default 30); returns nil on timeout."
                    "exit 0\nedited\n"))
     (should-not (file-exists-p (expand-file-name "new.txt" root)))))
 
+;;;; Review and apply
+
+(ert-deftest sandbox-tools-test-review-regular-files-only ()
+  "Only regular file changes are summarized, diffed and applied."
+  (sandbox-tools-tests--with-bwrap
+    (sandbox-tools-tests--write "keep.txt" "orig\n")
+    (sandbox-tools-tests--write "del.txt" "gone\n")
+    (sandbox-tools-tests--write "mode.sh" "echo hi\n")
+    (set-file-modes (expand-file-name "mode.sh" root) #o644)
+    (make-symbolic-link "target" (expand-file-name "hostlink" root))
+    (should (equal (sandbox-tools-tests--run
+                    (concat "echo changed > keep.txt; rm del.txt hostlink; "
+                            "chmod +x mode.sh; echo new > new.txt; "
+                            "ln -s target link; mkfifo pipe; "
+                            "mkdir newdir; echo x > newdir/x"))
+                   "exit 0\n"))
+    (let* ((summary (sandbox-tools--summary root))
+           (items (mapcar #'sandbox-tools--item summary))
+           (pairs (sort (mapcar (lambda (item)
+                                  (format "%s:%s" (cdr item) (car item)))
+                                items)
+                        #'string<)))
+      (should (equal pairs
+                     '("change:keep.txt"
+                       "change:new.txt"
+                       "change:newdir/x"
+                       "delete:del.txt")))
+      ;; Diffing must not hang on the FIFO or include non-regular files.
+      (should (sandbox-tools--diff root summary))
+      (with-current-buffer "*sandbox diff*"
+        (should (string-match-p "changed" (buffer-string)))
+        (should-not (string-match-p "pipe" (buffer-string)))
+        (should-not (string-match-p "link" (buffer-string))))
+      (cl-letf (((symbol-function 'yes-or-no-p) (lambda (&rest _) t)))
+        (sandbox-tools--apply-plan root summary (sandbox-tools--build-plan summary)))
+      (should (equal (with-temp-buffer
+                       (insert-file-contents (expand-file-name "keep.txt" root))
+                       (buffer-string))
+                     "changed\n"))
+      (should-not (file-exists-p (expand-file-name "del.txt" root)))
+      (should (equal (with-temp-buffer
+                       (insert-file-contents (expand-file-name "new.txt" root))
+                       (buffer-string))
+                     "new\n"))
+      (should (file-exists-p (expand-file-name "newdir/x" root)))
+      (should-not (file-symlink-p (expand-file-name "link" root)))
+      (should-not (file-exists-p (expand-file-name "pipe" root)))
+      (should (file-symlink-p (expand-file-name "hostlink" root)))
+      (should-not (file-executable-p (expand-file-name "mode.sh" root))))))
+
 ;;;; run_command tool
 
 (require 'cl-lib)
@@ -544,53 +603,46 @@ Waits at most WAIT seconds (default 30); returns nil on timeout."
   "Call the run_command tool with ARGS; return the callback's result."
   (sandbox-tools-tests--call-tool "run_command" args))
 
-(defmacro sandbox-tools-tests--with-mock-run (confirm &rest body)
-  "Run BODY with `sandbox-tools--run' and network confirmation mocked.
-CONFIRM is the value the confirmation prompt returns.  Binds `calls'
-to a list of (COMMAND NETWORK) for each run, and `prompts' to the
-commands the user was asked to approve, both oldest first."
-  (declare (indent 1) (debug t))
-  `(let ((calls nil)
-         (prompts nil))
+(defmacro sandbox-tools-tests--with-mock-run (&rest body)
+  "Run BODY with `sandbox-tools--run' mocked.
+Binds `calls' to a list of (COMMAND NETWORK) for each run, oldest first."
+  (declare (indent 0) (debug t))
+  `(let ((calls nil))
      (cl-letf (((symbol-function 'sandbox-tools--run)
                 (lambda (cb command &optional network _stdin)
                   (setq calls (append calls (list (list command network))))
                   (funcall cb "mock result")
-                  nil))
-               ((symbol-function 'sandbox-tools--confirm-network)
-                (lambda (command)
-                  (setq prompts (append prompts (list command)))
-                  ,confirm)))
+                  nil)))
        ,@body)))
 
 (ert-deftest sandbox-tools-test-run-command-network-arg ()
-  "Only a true `network' asks for approval and enables the network."
+  "The tool passes network and declared domains through unchanged."
   (sandbox-tools-tests--with-project
-    (sandbox-tools-tests--with-mock-run t
+    (sandbox-tools-tests--with-mock-run
       (should (equal (sandbox-tools-tests--run-command "ls") "mock result"))
       (should (equal (sandbox-tools-tests--run-command "ls" :json-false)
                      "mock result"))
       (should (equal (sandbox-tools-tests--run-command "ls" nil) "mock result"))
-      (should-not prompts)
       (should (equal (sandbox-tools-tests--run-command "curl x" t)
                      "mock result"))
-      (should (equal prompts '("curl x")))
-      (should (equal calls '(("ls" nil) ("ls" nil) ("ls" nil)
-                             ("curl x" t)))))))
-
-(ert-deftest sandbox-tools-test-run-command-network-denied ()
-  "A denied network request never runs the command."
-  (sandbox-tools-tests--with-project
-    (sandbox-tools-tests--with-mock-run nil
-      (should (equal (sandbox-tools-tests--run-command "curl x" t)
-                     "User denied network execution of this command."))
-      (should (equal prompts '("curl x")))
-      (should-not calls))))
+      (should (equal (sandbox-tools-tests--run-command
+                      "curl x" nil '("pypi.org" "files.pythonhosted.org:443"))
+                     "mock result"))
+      (should (equal (sandbox-tools-tests--run-command
+                      "curl x" t '("pypi.org"))
+                     "mock result"))
+      (should (equal calls
+                     '(("ls" nil)
+                       ("ls" nil)
+                       ("ls" nil)
+                       ("curl x" t)
+                       ("curl x" ("pypi.org" "files.pythonhosted.org:443"))
+                       ("curl x" ("pypi.org"))))))))
 
 (ert-deftest sandbox-tools-test-run-command-bad-args ()
-  "A missing or non-string command is reported through the callback."
+  "Bad arguments are reported through the callback."
   (sandbox-tools-tests--with-project
-    (sandbox-tools-tests--with-mock-run t
+    (sandbox-tools-tests--with-mock-run
       (dolist (command '(nil 42 ["ls"]))
         (let ((result (sandbox-tools-tests--run-command command)))
           (should (stringp result))
@@ -604,7 +656,7 @@ commands the user was asked to approve, both oldest first."
     (should (equal (sandbox-tools-tests--run-command "exit 2" :json-false)
                    "exit 2\n"))
     ;; Extra arguments from the model are ignored.
-    (should (equal (sandbox-tools-tests--run-command "pwd" nil "extra")
+    (should (equal (sandbox-tools-tests--run-command "pwd" nil nil "extra")
                    "exit 0\n/workspace\n"))))
 
 (ert-deftest sandbox-tools-test-run-command-no-network-by-default ()
@@ -613,17 +665,29 @@ commands the user was asked to approve, both oldest first."
                     "ls /proc/sys/net/ipv4/conf")
                    "exit 0\nall\ndefault\nlo\n"))))
 
-(ert-deftest sandbox-tools-test-run-command-network-approved ()
-  "An approved network request shares the host's interfaces."
+(ert-deftest sandbox-tools-test-run-command-network-filtered ()
+  "Network commands get a proxy environment but no host interfaces."
   (sandbox-tools-tests--with-bwrap
-    (cl-letf (((symbol-function 'sandbox-tools--confirm-network)
-               (lambda (_command) t)))
-      (let ((host (with-temp-buffer
-                    (call-process "ls" nil t nil "/proc/sys/net/ipv4/conf")
-                    (buffer-string))))
-        (should (equal (sandbox-tools-tests--run-command
-                        "ls /proc/sys/net/ipv4/conf" t)
-                       (concat "exit 0\n" host)))))))
+    (should (equal (sandbox-tools-tests--run-command
+                    "echo $HTTP_PROXY; echo $NO_PROXY; ls /proc/sys/net/ipv4/conf"
+                    t)
+                   "exit 0\nhttp://127.0.0.1:3128\n\nall\ndefault\nlo\n"))))
+
+(ert-deftest sandbox-tools-test-run-command-network-blocks-local ()
+  "The proxy refuses literal IPs and local hostnames even with network on."
+  (sandbox-tools-tests--with-bwrap
+    (with-temp-file (expand-file-name "probe.py" root)
+      (insert "import socket\n"
+              "def ask(target):\n"
+              "    s = socket.create_connection(('127.0.0.1', 3128), 5)\n"
+              "    req = f'CONNECT {target} HTTP/1.1\\r\\nHost: {target}\\r\\n\\r\\n'\n"
+              "    s.sendall(req.encode())\n"
+              "    print(s.recv(200).decode().splitlines()[0])\n"
+              "    s.close()\n"
+              "ask('127.0.0.1:80')\n"
+              "ask('localhost:80')\n"))
+    (should (equal (sandbox-tools-tests--run-command "python3 probe.py" t)
+                   "exit 0\nHTTP/1.1 403 Forbidden\nHTTP/1.1 403 Forbidden\n"))))
 
 (ert-deftest sandbox-tools-test-run-command-persistence ()
   "/tmp and overlay writes persist across calls; cwd and env do not."

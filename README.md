@@ -1,111 +1,131 @@
 # sandbox-tools
 
-This package provides functionality to run emacs commands (such as
-[gptel](https://github.com/karthink/gptel/) tool calls) in a
-[bubblewrap](https://github.com/containers/bubblewrap) (`bwrap`) sandbox.
-Changes to files are stored in an
-[overlay](https://en.wikipedia.org/wiki/OverlayFS) and can afterwards be
-merged into the host file system.
+Run commands (such as [gptel](https://github.com/karthink/gptel/) tool calls)
+in a [bubblewrap](https://github.com/containers/bubblewrap) (`bwrap`) sandbox.
+Changes are captured in an [overlay](https://en.wikipedia.org/wiki/OverlayFS)
+and can be reviewed before they are written to the host.
 
 ## Requirements
 
-- `Emacs 29` or later.
+- Emacs 29 or later
 - `bubblewrap` 0.9 or later, with overlayfs support
-- `rsync` for copying from/to the sandbox
+- `rsync`
+- `python3` for `edit_file` and filtered network access
 
-Optional:
-- [gptel](https://github.com/karthink/gptel/) to use the included model tools
-- `python3` for the `read_file` and `edit_file` LLM tools in the sandbox
+Optional: [gptel](https://github.com/karthink/gptel/).
 
 ## Installation
 
-Place this directory somewhere and load it:
+Place this directory on `load-path` and load it:
 
 ```elisp
 (add-to-list 'load-path "~/.emacs.d/lisp/sandbox-tools")
 (require 'sandbox-tools)
 ```
 
-If gptel is available, loading `sandbox-tools` will register `run_command`,
-`read_file`, `write_file`, and `edit_file` with gptel under the `sandbox` category (see
-below for details).
-
-To bind the menu to a key use for example:
+When gptel is available, loading the package registers `run_command` and
+`edit_file` under the `sandbox` category. Bind the command menu with:
 
 ```elisp
-(keymap-global-set "C-c s" #'sandbox-tools-menu)
+(keymap-global-set "C-c s" sandbox-tools-menu)
 ```
 
 ## Functionality
 
 ### Directories
 
-When a command or tool is called, the 'project' directory is found from the
-`default-directory` of the current file, in this order:
+The project root is found from the current `default-directory`: the nearest
+parent with `.git`, otherwise the `project.el` root, otherwise
+`default-directory` itself.
 
-1. The nearest parent folder with a `.git` entry
-2. Emacs' current `project.el` root (if available)
-3. `default-directory` itself is used
+Each project gets a directory under `sandbox-tools-scratch-dir`
+(default `~/.emacs.d/sandbox/`), named `<basename>-<hash>`:
 
-For each project, the module creates directories under
-`sandbox-tools-scratch-dir` (default: `~/.emacs.d/sandbox/`) of the form
-`<basename>-<hash>`. The main entries are:
+- `upper/`: pending changes, mounted at `/workspace` in the sandbox
+- `home/` and `tmp/`: sandbox `/home/sandbox` and `/tmp`
+- `work/`: overlayfs scratch space
 
-- `upper/`: the sandbox's pending changes. Inside the sandbox, the project is
-  mounted at `/workspace`. Files the sandbox creates or edits appear in
-  `upper/` at the same relative path. Changes in `upper/` can be copied back
-  through the `sandbox-tools-apply` method described below.
-- `home/` and `tmp/`: sandbox `/home/sandbox` and `/tmp`. These persist across
-  tool calls for that project.
-- `work/`: private scratch space required for overlayfs functionality
+`sandbox-tools-reset` removes `upper/` and `work/`; it can also remove
+`home/` and `tmp/`.
 
-`sandbox-tools-reset` removes `upper/`, `work/`, `home/` and `tmp/`.
+### Sandbox
 
-### Sandbox permissions and environment
+Each command runs in a fresh bubblewrap sandbox:
 
-Each tool or command starts a new bubblewrap sandbox, with the following properties:
+- Isolated namespaces
+- Minimal environment (see `sandbox-tools-preserve-env`)
+- Minimal `/dev` and `/proc`
+- Read-only host paths from `sandbox-tools-ro-binds`
+- No host network access by default
 
-- Isolated namespaces (see `sandbox-tools--base-args`)
-- A cleared minimal environment (see `sandbox-tools-env). Only variables in
-  `sandbox-tools-preserve-env` are preserved from the host shell.
-- A minimal `/dev` and `/proc`
-- Read-only access to host paths in `sandbox-tools-ro-binds` (if defined)
-- Network access is disabled, but `run_command` can request it. Approving shares
-the host network, including access to localhost.
+Writable host caches can be mounted with `sandbox-tools-cache-binds`, as
+`(HOST-SRC . SANDBOX-DST)` pairs. Such mounts bypass the overlay.
 
-There are no writable host mounts, but they can be added via `sandbox-tools-cache-binds` as `(HOST-SRC . SANDBOX-DST)` pairs, for example:
+### Network
 
-```elisp
-(setq sandbox-tools-cache-binds
-      '(("~/.cache/some-tool" . "/home/sandbox/.cache/some-tool")))
+Network access is off by default. When enabled, the sandbox uses a host-side
+filtering HTTP proxy over a Unix socket. Only hosts on the whitelist are
+reachable; private, loopback, link-local and reserved addresses are always
+blocked.
+
+Whitelist entries come from `sandbox-tools-network-whitelist` and the
+project's `.sandbox-whitelist` file:
+
 ```
+# One entry per line
+pypi.org
+*.files.pythonhosted.org
+gitlab.com:443
+```
+
+An entry without a port allows ports 80 and 443. `*.host` matches subdomains
+at DNS label boundaries. Domains declared by `run_command` that are not
+whitelisted are confirmed before the command starts. Other unlisted domains
+receive HTTP 403.
 
 ## gptel tools
 
-Tool calls do not ask for confirmation, except for network acces.
+- **`run_command`** runs a Bash command from `/workspace`. Each call starts a
+  fresh shell; cwd and environment reset, `/tmp` persists. Output is capped;
+  long output is stored in a temporary file and its head and tail are
+  returned. Pass `network: true` for filtered network access, optionally with
+  `domains: ["pypi.org", ...]`.
+- **`edit_file`** replaces a literal block in an existing file. It tolerates
+  whitespace and indentation differences, reports ambiguous matches, and
+  returns a short success message. Requires `python3`.
 
-- **`run_command`** runs a Bash command from `/workspace`. Each call gets a
-  fresh shell and environment. Commands are queued an execute sequentially per
-  project. Output is capped; when it exceeds `sandbox-tools-max-output`, it is
-  stored in a temporary file and only the start and end of the output are
-  returned.
-- **`read_file`** returns a text file's lines. Output is cut after
-  `sandbox-tools-max-read-output` bytes. Requires Python 3 in the sandbox.
-- **`write_file`** creates or overwrites a file in the project overlay.
-- **`edit_file`** replaces a literal block in a file. Requires Python 3 in the
-  sandbox.
+## Reviewing changes
 
-## Reviewing, applying, and discarding changes
+Bind `sandbox-tools-menu` to a key as shown above. The menu provides:
 
-The following commands can be accessed through the `sandbox-tools-menu`:
+- `d` show diff
+- `a` apply selected changes
+- `r` discard sandbox changes
+- `!` run a command in the sandbox (prefix argument enables network)
+- `w` edit the project network whitelist
 
-- `sandbox-tools-diff` displays changes between sandbox and host
-- `sandbox-tools-apply` to copy the selected items to the host project
-- `sandbox-tools-reset` to discard the changes in the sandbox
-- `sandbox-tools-status` reports whether a command is running and whether there are changes
-- `sandbox-tools-interrupt` kills running command processes for the current project
-- `sandbox-tools-command` run a custom command in the sandbox
+Only regular files are reviewed and applied; mode changes, symlinks,
+special files and directory changes are ignored.
+
+`sandbox-tools-status` reports whether the sandbox has changes or a running
+command. `sandbox-tools-cancel` cancels queued and running commands.
+
+In `*sandbox diff*`, `q` quits. In `*sandbox apply*`, `SPC` toggles the
+change at point or in the active region, `a` selects all, `N` selects none,
+`C-c C-c` applies, and `q` aborts. Applying refuses to overwrite files with
+modified buffers. Files under `.git` are ignored.
 
 ## Configuration
 
-Options are in the `sandbox-tools` customization group.
+Options are in the `sandbox-tools` customization group. Common settings:
+
+- `sandbox-tools-scratch-dir`
+- `sandbox-tools-ro-binds`
+- `sandbox-tools-cache-binds`
+- `sandbox-tools-preserve-env`
+- `sandbox-tools-path`
+- `sandbox-tools-max-output`
+- `sandbox-tools-timeout`
+- `sandbox-tools-cancel-on-abort`
+- `sandbox-tools-network-whitelist`
+- `sandbox-tools-network-whitelist-file`
