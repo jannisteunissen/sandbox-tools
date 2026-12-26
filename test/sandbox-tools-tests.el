@@ -547,54 +547,6 @@ Waits at most WAIT seconds (default 30); returns nil on timeout."
 
 ;;;; Review and apply
 
-(ert-deftest sandbox-tools-test-review-regular-files-only ()
-  "Only regular file changes are summarized, diffed and applied."
-  (sandbox-tools-tests--with-bwrap
-    (sandbox-tools-tests--write "keep.txt" "orig\n")
-    (sandbox-tools-tests--write "del.txt" "gone\n")
-    (sandbox-tools-tests--write "mode.sh" "echo hi\n")
-    (set-file-modes (expand-file-name "mode.sh" root) #o644)
-    (make-symbolic-link "target" (expand-file-name "hostlink" root))
-    (should (equal (sandbox-tools-tests--run
-                    (concat "echo changed > keep.txt; rm del.txt hostlink; "
-                            "chmod +x mode.sh; echo new > new.txt; "
-                            "ln -s target link; mkfifo pipe; "
-                            "mkdir newdir; echo x > newdir/x"))
-                   "exit 0\n"))
-    (let* ((summary (sandbox-tools--summary root))
-           (items (mapcar #'sandbox-tools--item summary))
-           (pairs (sort (mapcar (lambda (item)
-                                  (format "%s:%s" (cdr item) (car item)))
-                                items)
-                        #'string<)))
-      (should (equal pairs
-                     '("change:keep.txt"
-                       "change:new.txt"
-                       "change:newdir/x"
-                       "delete:del.txt")))
-      ;; Diffing must not hang on the FIFO or include non-regular files.
-      (should (sandbox-tools--diff root summary))
-      (with-current-buffer "*sandbox diff*"
-        (should (string-match-p "changed" (buffer-string)))
-        (should-not (string-match-p "pipe" (buffer-string)))
-        (should-not (string-match-p "link" (buffer-string))))
-      (cl-letf (((symbol-function 'yes-or-no-p) (lambda (&rest _) t)))
-        (sandbox-tools--apply-plan root summary (sandbox-tools--build-plan summary)))
-      (should (equal (with-temp-buffer
-                       (insert-file-contents (expand-file-name "keep.txt" root))
-                       (buffer-string))
-                     "changed\n"))
-      (should-not (file-exists-p (expand-file-name "del.txt" root)))
-      (should (equal (with-temp-buffer
-                       (insert-file-contents (expand-file-name "new.txt" root))
-                       (buffer-string))
-                     "new\n"))
-      (should (file-exists-p (expand-file-name "newdir/x" root)))
-      (should-not (file-symlink-p (expand-file-name "link" root)))
-      (should-not (file-exists-p (expand-file-name "pipe" root)))
-      (should (file-symlink-p (expand-file-name "hostlink" root)))
-      (should-not (file-executable-p (expand-file-name "mode.sh" root))))))
-
 ;;;; run_command tool
 
 (require 'cl-lib)
@@ -701,6 +653,139 @@ Binds `calls' to a list of (COMMAND NETWORK) for each run, oldest first."
                    "exit 0\nt\nw\n/workspace\nunset\n"))
     (should (equal (sandbox-tools-tests--run-command "cd sub && pwd")
                    "exit 0\n/workspace/sub\n"))))
+
+(ert-deftest sandbox-tools-test-item-parsing ()
+  "Itemized lines keep spaces, including trailing ones, in file names."
+  (should (equal (sandbox-tools--item "*deleting   old name ")
+                 '("old name " . delete)))
+  (should (equal (sandbox-tools--item ">f+++++++++ new name ")
+                 '("new name " . change)))
+  (should (equal (sandbox-tools--item "cL+++++++++ rel-link")
+                 '("rel-link" . change)))
+  (should (equal (sandbox-tools--item ".f...p..... script")
+                 '("script" . change)))
+  (should-not (sandbox-tools--item "sending incremental file list")))
+
+(ert-deftest sandbox-tools-test-summary-symlinks-and-metadata ()
+  "Summary keeps symlink changes and metadata-only changes."
+  (sandbox-tools-tests--with-bwrap
+    (sandbox-tools-tests--write "keep.txt" "keep\n")
+    (set-file-modes (expand-file-name "keep.txt" root) #o644)
+    (sandbox-tools-tests--write "target.txt" "target\n")
+    (should (equal (sandbox-tools-tests--run
+                    (concat "chmod 755 keep.txt; mkdir empty-dir; "
+                            "ln -s target.txt rel-link; "
+                            "ln -s /etc/passwd abs-link; "
+                            "echo x > 'space file'; echo y > 'trail '"))
+                   "exit 0\n"))
+    (let ((summary (sandbox-tools--summary root)))
+      (should (member "cL+++++++++ rel-link" summary))
+      (should (member "cL+++++++++ abs-link" summary))
+      (should (member ">f+++++++++ space file" summary))
+      (should (member ">f+++++++++ trail " summary))
+      (should (member "cd+++++++++ empty-dir/" summary))
+      (should (seq-some (lambda (line)
+                          (and (string-prefix-p ".f" line)
+                               (string-suffix-p " keep.txt" line)))
+                        summary))
+      (let ((items (sandbox-tools--build-plan summary root)))
+        (should-not (sandbox-tools-item-selected
+                     (seq-find (lambda (item)
+                                 (equal (sandbox-tools-item-path item) "abs-link"))
+                               items)))
+        (should (sandbox-tools-item-selected
+                 (seq-find (lambda (item)
+                             (equal (sandbox-tools-item-path item) "rel-link"))
+                           items))))
+      ;; The diff shows symlink target changes instead of failing.
+      (sandbox-tools--diff root summary)
+      (with-current-buffer "*sandbox diff*"
+        (should (string-match-p "\\+symlink -> target.txt" (buffer-string)))
+        (should-not (string-match-p "diff failed" (buffer-string)))))))
+
+(ert-deftest sandbox-tools-test-apply-symlinks-metadata-dirs ()
+  "Apply copies safe symlinks, modes and empty directories."
+  (sandbox-tools-tests--with-bwrap
+    (sandbox-tools-tests--write "keep.txt" "keep\n")
+    (set-file-modes (expand-file-name "keep.txt" root) #o644)
+    (sandbox-tools-tests--write "target.txt" "target\n")
+    (make-directory (expand-file-name "dir" root))
+    (sandbox-tools-tests--write "dir/a.txt" "a\n")
+    (set-file-modes (expand-file-name "dir" root) #o755)
+    (sandbox-tools-tests--run
+     (concat "chmod 755 keep.txt; chmod 700 dir; echo z >> dir/a.txt; "
+             "mkdir empty-dir; "
+             "ln -s target.txt rel-link; ln -s /etc/passwd abs-link; "
+             "echo x > 'space file'; echo y > 'trail '"))
+    (let* ((summary (sandbox-tools--summary root))
+           (items (sandbox-tools--build-plan summary root)))
+      (sandbox-tools--apply-plan root summary items)
+      (should (= (file-modes (expand-file-name "keep.txt" root)) #o755))
+      (should (= (file-modes (expand-file-name "dir" root)) #o700))
+      (should (equal (with-temp-buffer
+                       (insert-file-contents (expand-file-name "dir/a.txt" root))
+                       (buffer-string))
+                     "a\nz\n"))
+      (should (file-directory-p (expand-file-name "empty-dir" root)))
+      (should (equal (file-symlink-p (expand-file-name "rel-link" root))
+                     "target.txt"))
+      (should-not (file-exists-p (expand-file-name "abs-link" root)))
+      (should (equal (with-temp-buffer
+                       (insert-file-contents (expand-file-name "space file" root))
+                       (buffer-string))
+                     "x\n"))
+      (should (equal (with-temp-buffer
+                       (insert-file-contents (expand-file-name "trail " root))
+                       (buffer-string))
+                     "y\n"))
+      ;; Selecting an unsafe symlink is refused before anything is applied.
+      (dolist (item items)
+        (setf (sandbox-tools-item-selected item) t))
+      (should-error (sandbox-tools--apply-plan root summary items)
+                    :type 'user-error))))
+
+(ert-deftest sandbox-tools-test-apply-restores-directory-metadata ()
+  "Applying files does not leave stale directory mtimes in the overlay."
+  (sandbox-tools-tests--with-bwrap
+    (sandbox-tools-tests--write "keep.txt" "keep\n")
+    (sandbox-tools-tests--write ".hidden" "hidden\n")
+    (make-directory (expand-file-name "dir" root))
+    (sandbox-tools-tests--write "dir/file.txt" "file\n")
+    ;; Leave a hidden change unselected, so the overlay is retained and
+    ;; the summary can be checked again after applying the visible items.
+    (sandbox-tools-tests--run
+     (concat "touch -d '2001-01-01 00:00:00' dir; "
+             "echo more >> dir/file.txt; echo hidden >> .hidden"))
+    (let* ((summary (sandbox-tools--summary root))
+           (items (sandbox-tools--build-plan summary root)))
+      (should (member ".d..t...... dir/" summary))
+      (sandbox-tools--apply-plan root summary items)
+      (let ((remaining (sandbox-tools--summary root)))
+        (should (seq-some (lambda (line)
+                            (string-suffix-p " .hidden" line))
+                          remaining))
+        (should-not (seq-some (lambda (line)
+                                (string-suffix-p " dir/" line))
+                              remaining))))))
+
+(ert-deftest sandbox-tools-test-apply-deletions ()
+  "Apply deletes files, empty directories and symlinks with odd names."
+  (sandbox-tools-tests--with-bwrap
+    (sandbox-tools-tests--write "gone.txt" "gone\n")
+    (sandbox-tools-tests--write "trail gone " "gone\n")
+    (sandbox-tools-tests--write "target.txt" "target\n")
+    (make-directory (expand-file-name "gone-dir" root))
+    (make-symbolic-link "target.txt" (expand-file-name "gone-link" root))
+    (sandbox-tools-tests--run
+     "rm gone.txt 'trail gone ' gone-link; rmdir gone-dir")
+    (let* ((summary (sandbox-tools--summary root))
+           (items (sandbox-tools--build-plan summary root)))
+      (should (member "*deleting   trail gone " summary))
+      (cl-letf (((symbol-function 'sandbox-tools--confirm-deletions)
+                 (lambda (_deletions) t)))
+        (sandbox-tools--apply-plan root summary items))
+      (dolist (file '("gone.txt" "trail gone " "gone-dir" "gone-link"))
+        (should-not (file-exists-p (expand-file-name file root)))))))
 
 (provide 'sandbox-tools-tests)
 ;;; sandbox-tools-tests.el ends here

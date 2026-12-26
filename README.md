@@ -104,9 +104,6 @@ Bind `sandbox-tools-menu` to a key as shown above. The menu provides:
 - `!` run a command in the sandbox (prefix argument enables network)
 - `w` edit the project network whitelist
 
-Only regular files are reviewed and applied; mode changes, symlinks,
-special files and directory changes are ignored.
-
 `sandbox-tools-status` reports whether the sandbox has changes or a running
 command. `sandbox-tools-cancel` cancels queued and running commands.
 
@@ -114,6 +111,11 @@ In `*sandbox diff*`, `q` quits. In `*sandbox apply*`, `SPC` toggles the
 change at point or in the active region, `a` selects all, `N` selects none,
 `C-c C-c` applies, and `q` aborts. Applying refuses to overwrite files with
 modified buffers. Files under `.git` are ignored.
+
+Changes are detected with `rsync`, so content edits, new or empty
+directories, file modes and symlinks are all listed.  Safe relative
+symlinks can be applied; absolute symlinks and symlinks that resolve
+outside the project are shown but are refused on apply.
 
 ## Configuration
 
