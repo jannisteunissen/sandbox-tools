@@ -45,12 +45,18 @@ An async gptel tool must always call its callback, or the request hangs."
 ;;;; run_command
 
 (defun sandbox-tools--domain-arg (domains)
-  "Normalize the DOMAINS tool argument.
-Return nil for an absent, JSON null or JSON false value, a list for an
-array, and any other value unchanged so the caller can reject it."
-  (cond ((memq domains '(nil :null :json-false)) nil)
-        ((vectorp domains) (append domains nil))
-        (t domains)))
+  "Normalize the DOMAINS tool argument into a list of strings or nil.
+Signal a `user-error' unless DOMAINS is absent, JSON null, JSON false
+or an array of strings."
+  (let ((domains (cond ((memq domains '(nil :null :json-false)) nil)
+                       ((vectorp domains) (append domains nil))
+                       (t domains))))
+    (cond ((null domains) nil)
+          ((and (listp domains) (seq-every-p #'stringp domains))
+           domains)
+          (t (user-error
+              "Invalid argument `domains': expected an array of strings, got %S"
+              domains)))))
 
 (gptel-make-tool
  :name "run_command" :category "sandbox" :async t :include t :confirm nil
@@ -75,14 +81,8 @@ for example [\"pypi.org\"]. Implies network=true."))
    (sandbox-tools--with-cb cb
      (let* ((command (sandbox-tools--string-arg "command" command))
             (domains (sandbox-tools--domain-arg domains))
-            (network (cond ((null domains)
-                            (and (sandbox-tools--true-p network) t))
-                           ((and (listp domains)
-                                 (seq-every-p #'stringp domains))
-                            domains)
-                           (t (user-error
-                               "Invalid argument `domains': expected an array of strings, got %S"
-                               domains)))))
+            (network (or domains
+                         (and (sandbox-tools--true-p network) t))))
        (sandbox-tools--run cb command network)))))
 
 ;;;; edit_file

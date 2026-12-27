@@ -118,6 +118,8 @@ def normalize_hostname(host):
         host = host.encode("idna").decode("ascii")
     except UnicodeError as exc:
         raise ValueError("invalid hostname") from exc
+    if ":" in host or is_ip_literal(host):
+        raise ValueError("IP addresses are not allowed; use a hostname")
     if len(host) > 253:
         raise ValueError("hostname too long")
     labels = host.split(".")
@@ -197,11 +199,7 @@ def normalize_rule(raw):
     if not text:
         raise ValueError("empty domain")
     host, port = parse_host_port(text, default_port=None)
-    if ":" in host or is_ip_literal(host):
-        raise ValueError("IP addresses cannot be whitelisted; use a hostname")
     host = normalize_hostname(host)
-    if ":" in host or is_ip_literal(host):
-        raise ValueError("IP addresses cannot be whitelisted; use a hostname")
     if wildcard and "." not in host:
         raise ValueError("wildcard domain needs at least two labels")
     return host, wildcard, port
@@ -259,15 +257,13 @@ def blocked_ip_reason(address):
         if addr.is_private:
             return "private address"
         return "reserved address"
-    if (not addr.is_global or addr.is_private or addr.is_loopback
-            or addr.is_link_local or addr.is_multicast or addr.is_reserved
-            or addr.is_unspecified):
+    if not addr.is_global:
         return "non-public address"
     return None
 
 
 def resolve_vetted(host, port):
-    """Resolve HOST and return (infos, None) or raise ProxyError.
+    """Resolve HOST and return vetted getaddrinfo entries, or raise ProxyError.
 
     Every returned address is checked before a connection is attempted.
     The caller connects to one of the returned sockaddr tuples directly,
@@ -323,11 +319,8 @@ class Policy:
     def __init__(self, rules):
         self.rules = list(rules)
 
-    def allowed_reason(self, host, port):
-        for rule in self.rules:
-            if rule_matches(rule, host, port):
-                return "whitelisted"
-        return None
+    def allows(self, host, port):
+        return any(rule_matches(rule, host, port) for rule in self.rules)
 
     def authorize(self, host, port):
         """Return (HOST, getaddrinfo entries) for HOST:PORT or raise."""
@@ -336,17 +329,17 @@ class Policy:
             host = host[1:-1]
         host = host.rstrip(".").lower()
         target = f"{host}:{port}"
-        reason = blocked_name_reason(host)
-        if reason:
-            raise ProxyError(403, f"{target} blocked ({reason})")
         try:
             host = normalize_hostname(host)
         except ValueError as exc:
+            reason = blocked_name_reason(host)
+            if reason:
+                raise ProxyError(403, f"{target} blocked ({reason})") from exc
             raise ProxyError(400, f"invalid hostname {target}: {exc}") from exc
         reason = blocked_name_reason(host)
         if reason:
             raise ProxyError(403, f"{target} blocked ({reason})")
-        if not self.allowed_reason(host, port):
+        if not self.allows(host, port):
             raise ProxyError(403, f"{target} is not on the whitelist")
         infos = resolve_vetted(host, port)
         return host, infos
@@ -454,16 +447,15 @@ def find_header(headers, wanted):
     return [value for name, value in headers if name.lower() == wanted]
 
 
-def parse_proxy_request(target, headers, method):
-    """Return (host, port, path) for a non-CONNECT proxy request."""
+def parse_proxy_request(target, headers, _method=None):
+    """Return (host, port, path) for a non-CONNECT proxy request.
+    _METHOD is accepted for backwards compatibility and ignored."""
     host_headers = find_header(headers, "host")
     if len(host_headers) > 1:
         raise ProxyError(400, "multiple Host headers")
 
     if target.lower().startswith("http://"):
         parsed = urlsplit(target)
-        if parsed.scheme.lower() != "http":
-            raise ProxyError(400, "unsupported proxy target scheme")
         if parsed.username is not None or parsed.password is not None:
             raise ProxyError(400, "userinfo is not allowed in proxy target")
         if not parsed.hostname:
@@ -528,58 +520,62 @@ class ProxyHandler(socketserver.StreamRequestHandler):
                 raise ProxyError(400, "unsupported HTTP version")
 
             if method.upper() == "CONNECT":
-                try:
-                    host, port = parse_host_port(target, default_port=443,
-                                                 require_port=False)
-                except ValueError as exc:
-                    raise ProxyError(400, f"invalid CONNECT target: {exc}") from exc
-                host, infos = self.server.policy.authorize(host, port)
-                remote = connect_vetted(infos, port)
-                try:
-                    conn.sendall(
-                        b"HTTP/1.1 200 Connection established\r\n"
-                        b"Proxy-Agent: sandbox-tools\r\n\r\n")
-                    if leftover:
-                        remote.sendall(leftover)
-                    conn.settimeout(None)
-                    remote.settimeout(None)
-                    relay_sockets(conn, remote)
-                finally:
-                    remote.close()
-                return
-
-            host, port, path, host_headers = parse_proxy_request(
-                target, headers, method)
-            host, infos = self.server.policy.authorize(host, port)
-            remote = connect_vetted(infos, port)
-            try:
-                out_headers = []
-                for name, value in headers:
-                    lname = name.lower()
-                    if lname in ("host", "proxy-connection", "connection",
-                                 "keep-alive", "proxy-authorization"):
-                        continue
-                    out_headers.append(f"{name}: {value}")
-                host_value = host if port == 80 else f"{host}:{port}"
-                out_headers.insert(0, f"Host: {host_value}")
-                out_headers.append("Connection: close")
-                out = (f"{method} {path} HTTP/1.1\r\n"
-                       + "\r\n".join(out_headers) + "\r\n\r\n").encode(
-                           "latin-1", "replace")
-                remote.sendall(out + leftover)
-                conn.settimeout(None)
-                remote.settimeout(None)
-                # One request per connection: forcing Connection: close
-                # prevents a second request from reusing an approved tunnel.
-                relay_sockets(conn, remote, idle_timeout=60)
-            finally:
-                remote.close()
+                self._handle_connect(conn, target, leftover)
+            else:
+                self._handle_http(conn, method, target, headers, leftover)
         except ProxyError as exc:
             send_error(conn, exc.status, exc.detail)
         except (BrokenPipeError, ConnectionResetError, socket.timeout):
             pass
         except Exception as exc:  # Keep one bad request from killing the proxy.
             send_error(conn, 400, f"proxy error: {exc}")
+
+    def _handle_connect(self, conn, target, leftover):
+        try:
+            host, port = parse_host_port(target, default_port=443,
+                                         require_port=False)
+        except ValueError as exc:
+            raise ProxyError(400, f"invalid CONNECT target: {exc}") from exc
+        host, infos = self.server.policy.authorize(host, port)
+        remote = connect_vetted(infos, port)
+        try:
+            conn.sendall(
+                b"HTTP/1.1 200 Connection established\r\n"
+                b"Proxy-Agent: sandbox-tools\r\n\r\n")
+            if leftover:
+                remote.sendall(leftover)
+            conn.settimeout(None)
+            remote.settimeout(None)
+            relay_sockets(conn, remote)
+        finally:
+            remote.close()
+
+    def _handle_http(self, conn, method, target, headers, leftover):
+        host, port, path, _host_headers = parse_proxy_request(target, headers)
+        host, infos = self.server.policy.authorize(host, port)
+        remote = connect_vetted(infos, port)
+        try:
+            out_headers = []
+            for name, value in headers:
+                lname = name.lower()
+                if lname in ("host", "proxy-connection", "connection",
+                             "keep-alive", "proxy-authorization"):
+                    continue
+                out_headers.append(f"{name}: {value}")
+            host_value = host if port == 80 else f"{host}:{port}"
+            out_headers.insert(0, f"Host: {host_value}")
+            out_headers.append("Connection: close")
+            out = (f"{method} {path} HTTP/1.1\r\n"
+                   + "\r\n".join(out_headers) + "\r\n\r\n").encode(
+                       "latin-1", "replace")
+            remote.sendall(out + leftover)
+            conn.settimeout(None)
+            remote.settimeout(None)
+            # One request per connection: forcing Connection: close
+            # prevents a second request from reusing an approved tunnel.
+            relay_sockets(conn, remote, idle_timeout=60)
+        finally:
+            remote.close()
 
 
 class ThreadingUnixServer(socketserver.ThreadingMixIn,
@@ -690,7 +686,7 @@ def build_parser():
     proxy.set_defaults(func=run_proxy)
 
     relay = sub.add_parser("relay", help="sandbox TCP-to-Unix relay")
-    relay.add_argument("--listen", default="127.0.0.1:3128",
+    relay.add_argument("--listen", required=True,
                        help="TCP address to listen on inside the sandbox")
     relay.add_argument("--unix", required=True,
                        help="proxy Unix socket path inside the sandbox")

@@ -51,7 +51,7 @@ def finish(res, n, how):
 
 # --- 1. Exact substring match ------------------------------------------------
 c = src.count(old)
-if c == 1 or (c > 1 and mode == "all"):
+if c and (c == 1 or mode == "all"):
     finish(src.replace(old, new, -1 if mode == "all" else 1), c, "exact")
 if c > 1:
     # Ambiguous: report where each (non-overlapping, like str.count) match is.

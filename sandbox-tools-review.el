@@ -46,19 +46,12 @@ top at /merged."
       "--ro-overlay" "/merged"
       "--" ,@command)))
 
-(defun sandbox-tools--review (root &rest command)
-  "Run COMMAND in a sandbox that shows project ROOT twice, read-only.
+(defun sandbox-tools--review (root command &optional infile)
+  "Run COMMAND, a list, in a sandbox that shows project ROOT twice, read-only.
 /real is the project as it is on the host; /merged is the project with
-the sandbox's changes on top.  Output goes to the current buffer.
-Return the exit status."
-  (sandbox-tools--check-idle root)
-  (let ((default-directory (file-name-as-directory root)))
-    (apply #'call-process "bwrap" nil t nil
-           (sandbox-tools--review-args root command))))
-
-(defun sandbox-tools--review-with-input (root infile &rest command)
-  "Like `sandbox-tools--review', but feed file INFILE to COMMAND's stdin.
-Use this instead of positional arguments when the list can be large."
+the sandbox's changes on top.  If INFILE is non-nil, feed that file to
+COMMAND's stdin.  Output goes to the current buffer.  Return the exit
+status."
   (sandbox-tools--check-idle root)
   (let ((default-directory (file-name-as-directory root)))
     (apply #'call-process "bwrap" infile t nil
@@ -68,6 +61,10 @@ Use this instead of positional arguments when the list can be large."
   "Non-nil if `call-process' STATUS is an exit code no greater than MAX.
 MAX defaults to 0.  A string STATUS (killed by a signal) is a failure."
   (and (integerp status) (<= status (or max 0))))
+
+(defun sandbox-tools--result-ok-p (result)
+  "Non-nil if RESULT, a (STATUS . OUTPUT) pair, has success status."
+  (sandbox-tools--exit-ok-p (car result)))
 
 (defun sandbox-tools--status-desc (status)
   "Describe `call-process' STATUS for an error message."
@@ -138,6 +135,28 @@ to symlink paths."
   (seq-some (lambda (part) (string-prefix-p "." part))
             (split-string path "/" t)))
 
+(cl-defstruct (sandbox-tools--entry (:constructor sandbox-tools--entry-make))
+  "One parsed rsync summary line."
+  line path kind hidden)
+
+(defun sandbox-tools--parse-entry (line)
+  "Parse rsync summary LINE into a `sandbox-tools--entry', or nil."
+  (when-let* ((item (sandbox-tools--item line)))
+    (let ((path (car item)))
+      (sandbox-tools--entry-make :line line :path path
+                                 :kind (cdr item)
+                                 :hidden (sandbox-tools--hidden-p path)))))
+
+(defun sandbox-tools--as-entries (summary)
+  "Return SUMMARY as a list of `sandbox-tools--entry' objects.
+SUMMARY may already contain entries or rsync summary lines."
+  (delq nil
+        (mapcar (lambda (item)
+                  (if (sandbox-tools--entry-p item)
+                      item
+                    (sandbox-tools--parse-entry item)))
+                summary)))
+
 (defun sandbox-tools--symlink-target-safe-p (path target)
   "Non-nil if symlink TARGET at relative PATH stays inside the project.
 This matches rsync's --safe-links rules: a leading run of \"..\"
@@ -150,17 +169,14 @@ rejected, as is climbing above the root."
         (leading t)
         (safe t))
     (dolist (part (split-string target "/" t))
-      (cond ((equal part "..")
-             (if leading
-                 (progn
-                   (setq depth (1- depth))
-                   (when (< depth 0)
-                     (setq safe nil)))
-               (setq safe nil)))
-            ((equal part ".")
-             (setq leading nil))
-            (t
-             (setq leading nil))))
+      (if (equal part "..")
+          (if leading
+              (progn
+                (setq depth (1- depth))
+                (when (< depth 0)
+                  (setq safe nil)))
+            (setq safe nil))
+        (setq leading nil)))
     safe))
 
 (defun sandbox-tools--unsafe-symlink-target (root path)
@@ -188,34 +204,38 @@ links are not copied to the host."
 
 ;;;; Diff
 
-(defun sandbox-tools--summary (root)
-  "Return rsync's list of changes for ROOT as itemized line strings.
+(defun sandbox-tools--summary-entries (root)
+  "Return parsed entries for ROOT's sandbox changes, hidden paths last.
 This shows changes `diff' cannot, such as empty files, modes,
-symlinks and deletions.  Excluded paths are omitted.  Lines for
-hidden paths are moved to the end."
+symlinks and deletions.  Excluded paths are omitted."
   (pcase-let ((`(,status . ,output)
                (sandbox-tools--capture
-                 (sandbox-tools--review root
-                                        "rsync" "-ni" "-aH" "--delete"
-                                        "--out-format=%i %n"
-                                        "/merged/" "/real/"))))
+                 (sandbox-tools--review
+                  root
+                  '("rsync" "-ni" "-aH" "--delete"
+                    "--out-format=%i %n"
+                    "/merged/" "/real/")))))
     (unless (sandbox-tools--exit-ok-p status)
       (error "Failed to summarize sandbox changes: %s"
              (sandbox-tools--status-desc status)))
-    (let* ((lines (seq-filter
-                   (lambda (line)
-                     (let ((path (car (sandbox-tools--item line))))
-                       (and path
-                            (not (string-empty-p path))
-                            (not (equal path "./"))
-                            (not (sandbox-tools--excluded-p path)))))
-                   ;; Do not trim spaces: they can be part of a file
-                   ;; name.  Each item is exactly one line.
-                   (split-string output "\n" t)))
-           (hidden (lambda (line)
-                     (sandbox-tools--hidden-p
-                      (car (sandbox-tools--item line))))))
-      (append (seq-remove hidden lines) (seq-filter hidden lines)))))
+    (let ((entries
+           (seq-filter
+            (lambda (entry)
+              (let ((path (sandbox-tools--entry-path entry)))
+                (and (not (string-empty-p path))
+                     (not (equal path "./"))
+                     (not (sandbox-tools--excluded-p path)))))
+            ;; Do not trim spaces: they can be part of a file name.
+            ;; Each item is exactly one line.
+            (sandbox-tools--as-entries
+             (split-string output "\n" t)))))
+      (append (seq-remove #'sandbox-tools--entry-hidden entries)
+              (seq-filter #'sandbox-tools--entry-hidden entries)))))
+
+(defun sandbox-tools--summary (root)
+  "Return rsync's list of changes for ROOT as itemized line strings."
+  (mapcar #'sandbox-tools--entry-line
+          (sandbox-tools--summary-entries root)))
 
 (defconst sandbox-tools--diff-script "
 max=$1; limit=$2
@@ -261,15 +281,14 @@ Its two arguments are the per-file and total size limits.  Directories
 and non-regular files are skipped; symlinks are described without
 following them.")
 
-(defun sandbox-tools--diff-paths (summary)
-  "Relative paths named by SUMMARY, minus excluded paths."
+(defun sandbox-tools--diff-paths (entries)
+  "Relative paths in parsed ENTRIES, minus excluded paths."
   (seq-remove #'sandbox-tools--excluded-p
-              (mapcar (lambda (line) (car (sandbox-tools--item line)))
-                      summary)))
+              (mapcar #'sandbox-tools--entry-path entries)))
 
-(defun sandbox-tools--insert-diff (root summary)
-  "Insert a size-limited unified diff of the files in SUMMARY at point."
-  (let ((paths (sandbox-tools--diff-paths summary)))
+(defun sandbox-tools--insert-diff (root entries)
+  "Insert a size-limited unified diff of the files in ENTRIES at point."
+  (let ((paths (sandbox-tools--diff-paths entries)))
     (when paths
       ;; Pass PATHS on stdin: a few thousand paths would exceed ARG_MAX.
       (let ((list-file (make-temp-file "sandbox-tools-diff")))
@@ -278,11 +297,14 @@ following them.")
               (let ((coding-system-for-write 'utf-8-unix))
                 (with-temp-file list-file
                   (insert (string-join paths "\n") "\n")))
-              (let ((status (sandbox-tools--review-with-input
-                             root list-file
-                             "sh" "-c" sandbox-tools--diff-script "sh"
-                             (number-to-string sandbox-tools--diff-max-file-size)
-                             (number-to-string sandbox-tools--diff-max-output))))
+              (let ((status (sandbox-tools--review
+                             root
+                             (list "sh" "-c" sandbox-tools--diff-script "sh"
+                                   (number-to-string
+                                    sandbox-tools--diff-max-file-size)
+                                   (number-to-string
+                                    sandbox-tools--diff-max-output))
+                             list-file)))
                 (unless (sandbox-tools--exit-ok-p status)
                   (insert (format "\n# diff command failed (%s)\n"
                                   (sandbox-tools--status-desc status))))))
@@ -296,42 +318,45 @@ following them.")
 
 (defun sandbox-tools--diff (root summary)
   "Fill the *sandbox diff* buffer for ROOT from SUMMARY.
-Return non-nil if there are changes."
-  (with-current-buffer (get-buffer-create "*sandbox diff*")
-    ;; The buffer can outlive the project it was created in; call-process
-    ;; needs a valid working directory.
-    (setq default-directory (file-name-as-directory root))
-    (let ((inhibit-read-only t)
-          changed)
-      (remove-overlays)
-      (erase-buffer)
-      (sandbox-tools--insert-diff root summary)
-      (setq changed (not (null summary)))
-      (goto-char (point-min))
-      ;; diff-mode ignores lines starting with "#".
-      (when summary
-        (insert "# staged changes (rsync preview)\n"
-                (mapconcat (lambda (line) (concat "#   " line)) summary "\n")
-                "\n\n"))
-      (unless changed
-        (insert "No sandbox changes.\n"))
-      (diff-mode)
-      (when (> (buffer-size) sandbox-tools--diff-font-lock-size)
-        (setq-local diff-refine nil
-                    diff-font-lock-syntax nil)
-        (font-lock-mode -1))
-      (use-local-map (make-composed-keymap sandbox-tools-diff-mode-map
-                                           (current-local-map)))
-      (setq header-line-format
-            (substitute-command-keys
-             (if summary
-                 (format "%d change%s  \\[quit-window] quit"
-                         (length summary)
-                         (if (= (length summary) 1) "" "s"))
-               "No changes  \\[quit-window] quit")))
-      (setq buffer-read-only t)
-      (goto-char (point-min))
-      changed)))
+SUMMARY may be parsed entries or rsync summary lines.  Return non-nil
+if there are changes."
+  (let* ((entries (sandbox-tools--as-entries summary))
+         (lines (mapcar #'sandbox-tools--entry-line entries)))
+    (with-current-buffer (get-buffer-create "*sandbox diff*")
+      ;; The buffer can outlive the project it was created in; call-process
+      ;; needs a valid working directory.
+      (setq default-directory (file-name-as-directory root))
+      (let ((inhibit-read-only t)
+            changed)
+        (remove-overlays)
+        (erase-buffer)
+        (sandbox-tools--insert-diff root entries)
+        (setq changed (and lines t))
+        (goto-char (point-min))
+        ;; diff-mode ignores lines starting with "#".
+        (when lines
+          (insert "# staged changes (rsync preview)\n"
+                  (mapconcat (lambda (line) (concat "#   " line)) lines "\n")
+                  "\n\n"))
+        (unless changed
+          (insert "No sandbox changes.\n"))
+        (diff-mode)
+        (when (> (buffer-size) sandbox-tools--diff-font-lock-size)
+          (setq-local diff-refine nil
+                      diff-font-lock-syntax nil)
+          (font-lock-mode -1))
+        (use-local-map (make-composed-keymap sandbox-tools-diff-mode-map
+                                             (current-local-map)))
+        (setq header-line-format
+              (substitute-command-keys
+               (if lines
+                   (format "%d change%s  \\[quit-window] quit"
+                           (length lines)
+                           (if (= (length lines) 1) "" "s"))
+                 "No changes  \\[quit-window] quit")))
+        (setq buffer-read-only t)
+        (goto-char (point-min))
+        changed))))
 
 ;;;###autoload
 (defun sandbox-tools-diff ()
@@ -339,7 +364,7 @@ Return non-nil if there are changes."
   (interactive)
   (sandbox-tools--check-programs "bwrap" "rsync")
   (let ((root (sandbox-tools-root)))
-    (prog1 (sandbox-tools--diff root (sandbox-tools--summary root))
+    (prog1 (sandbox-tools--diff root (sandbox-tools--summary-entries root))
       (pop-to-buffer "*sandbox diff*"))))
 
 ;;;; Apply
@@ -352,18 +377,19 @@ Return non-nil if there are changes."
   selected)  ; non-nil if the user chose to apply it
 
 (defun sandbox-tools--build-plan (summary &optional root)
-  "Turn SUMMARY, a list of rsync -i lines, into `sandbox-tools-item's.
+  "Turn SUMMARY, parsed entries or rsync -i lines, into `sandbox-tools-item's.
 Changed directories are included so their modes and timestamps can be
 applied.  Hidden paths and, if ROOT is given, unsafe symlinks start
 out unselected."
   (let (items)
-    (pcase-dolist (`(,path . ,kind)
-                   (delq nil (mapcar #'sandbox-tools--item summary)))
-      (let ((hidden (or (sandbox-tools--hidden-p path)
-                        (and root
-                             (sandbox-tools--unsafe-symlink-target root path)
-                             t))))
-        (push (sandbox-tools-item--make :path path :kind kind
+    (dolist (entry (sandbox-tools--as-entries summary))
+      (let* ((path (sandbox-tools--entry-path entry))
+             (hidden (or (sandbox-tools--entry-hidden entry)
+                         (and root
+                              (sandbox-tools--unsafe-symlink-target root path)
+                              t))))
+        (push (sandbox-tools-item--make :path path
+                                        :kind (sandbox-tools--entry-kind entry)
                                         :hidden hidden :selected (not hidden))
               items)))
     (nreverse items)))
@@ -398,7 +424,7 @@ PATH must end in a slash and the directory must already exist in ROOT."
 
 (defun sandbox-tools--copy-directory (root path)
   "Create directory PATH under ROOT from the overlay, copying metadata.
-PATH must end in a slash.  Return an itemized description."
+PATH must end in a slash."
   (let* ((rel (directory-file-name path))
          (dst (expand-file-name rel root)))
     (unless (sandbox-tools--safe-host-path-p root rel)
@@ -411,43 +437,40 @@ PATH must end in a slash.  Return an itemized description."
       (delete-file dst))
     (unless (file-directory-p dst)
       (make-directory dst t))
-    (sandbox-tools--copy-directory-metadata root path)
-    (concat "cd+++++++++ " path "\n")))
+    (sandbox-tools--copy-directory-metadata root path)))
 
-(defun sandbox-tools--copy-directories (root dirs)
-  "Create selected DIRS under ROOT, parents first.
-Return (STATUS . OUTPUT) like `sandbox-tools--copy-files'."
-  (let ((status 0)
-        output)
-    (dolist (dir (sort (copy-sequence dirs)
-                       (lambda (a b) (< (length a) (length b)))))
-      (condition-case err
-          (push (sandbox-tools--copy-directory root dir) output)
-        (error
-         (setq status 1)
-         (push (format "Failed to create directory %s: %s\n"
-                       dir (error-message-string err))
-               output))))
-    (cons status (apply #'concat (nreverse output)))))
-
-(defun sandbox-tools--update-directory-metadata (root dirs)
-  "Copy metadata of selected DIRS under ROOT, parents first.
-The directories must already exist.  Return (STATUS . OUTPUT) like
-`sandbox-tools--copy-files'."
+(defun sandbox-tools--directory-op (root dirs fn label)
+  "Apply FN to each of DIRS under ROOT, parents first.
+LABEL describes the operation in error messages.  Return (STATUS . OUTPUT)
+like `sandbox-tools--copy-files'."
   (let ((status 0)
         output)
     (dolist (dir (sort (copy-sequence dirs)
                        (lambda (a b) (< (length a) (length b)))))
       (condition-case err
           (progn
-            (sandbox-tools--copy-directory-metadata root dir)
+            (funcall fn root dir)
             (push (concat "cd+++++++++ " dir "\n") output))
         (error
          (setq status 1)
-         (push (format "Failed to update directory %s: %s\n"
-                       dir (error-message-string err))
+         (push (format "Failed to %s %s: %s\n"
+                       label dir (error-message-string err))
                output))))
     (cons status (apply #'concat (nreverse output)))))
+
+(defun sandbox-tools--copy-directories (root dirs)
+  "Create selected DIRS under ROOT, parents first.
+Return (STATUS . OUTPUT) like `sandbox-tools--copy-files'."
+  (sandbox-tools--directory-op root dirs #'sandbox-tools--copy-directory
+                               "create directory"))
+
+(defun sandbox-tools--update-directory-metadata (root dirs)
+  "Copy metadata of selected DIRS under ROOT, parents first.
+The directories must already exist.  Return (STATUS . OUTPUT) like
+`sandbox-tools--copy-files'."
+  (sandbox-tools--directory-op root dirs
+                               #'sandbox-tools--copy-directory-metadata
+                               "update directory"))
 
 (defun sandbox-tools--copy-files (root files)
   "Copy FILES, relative paths, from ROOT's overlay upper dir to ROOT.
@@ -456,8 +479,7 @@ Return (STATUS . OUTPUT)."
   (let* ((dirs (seq-filter (lambda (file) (string-suffix-p "/" file)) files))
          (files (seq-remove (lambda (file) (string-suffix-p "/" file)) files))
          (dir-result (sandbox-tools--copy-directories root dirs)))
-    (if (or (not (integerp (car dir-result)))
-            (/= (car dir-result) 0)
+    (if (or (not (sandbox-tools--result-ok-p dir-result))
             (null files))
         dir-result
       (let ((list-file (make-temp-file "sandbox-tools-files")))
@@ -478,12 +500,10 @@ Return (STATUS . OUTPUT)."
                                        (file-name-as-directory root)))))))
               ;; Writing files updates their parent directories' mtimes, so
               ;; restore the selected directory metadata afterwards.
-              (if (and (integerp (car file-result))
-                       (= (car file-result) 0))
+              (if (sandbox-tools--result-ok-p file-result)
                   (let ((metadata-result
                          (sandbox-tools--update-directory-metadata root dirs)))
-                    (if (and (integerp (car metadata-result))
-                             (= (car metadata-result) 0))
+                    (if (sandbox-tools--result-ok-p metadata-result)
                         file-result
                       metadata-result))
                 file-result))
@@ -532,7 +552,8 @@ they are nonempty.  Symlinks are deleted without following them."
 
 (defun sandbox-tools--stale-p (root summary)
   "Non-nil if the sandbox changes of ROOT differ from SUMMARY."
-  (not (equal summary (sandbox-tools--summary root))))
+  (not (equal (sandbox-tools--as-entries summary)
+              (sandbox-tools--summary-entries root))))
 
 (defun sandbox-tools--apply-plan (root summary items)
   "Apply selected ITEMS of ROOT, whose plan was built from SUMMARY.
@@ -590,7 +611,7 @@ is applied the overlay is discarded; otherwise it is kept."
   (interactive)
   (sandbox-tools--check-programs "bwrap" "rsync")
   (let ((root (sandbox-tools-root)))
-    (let ((summary (sandbox-tools--summary root)))
+    (let ((summary (sandbox-tools--summary-entries root)))
       (unless (sandbox-tools--diff root summary)
         (user-error "No sandbox changes to apply"))
       (pop-to-buffer "*sandbox diff*")
@@ -798,6 +819,14 @@ With a prefix argument, enable the filtering network proxy."
   "r" #'sandbox-tools-reset
   "!" #'sandbox-tools-command
   "w" #'sandbox-tools-edit-network-whitelist)
+
+;;;###autoload
+(defun sandbox-tools-menu ()
+  "Show the sandbox-tools command menu.
+The next key selects a command from `sandbox-tools-menu'."
+  (interactive)
+  (set-transient-map sandbox-tools-menu nil nil
+                     "Sandbox: d diff, a apply, r reset, ! command, w whitelist"))
 
 (provide 'sandbox-tools-review)
 ;;; sandbox-tools-review.el ends here
