@@ -107,7 +107,9 @@ def normalize_hostname(host):
     host = host.strip()
     if host.startswith("[") and host.endswith("]"):
         host = host[1:-1]
-    host = host.rstrip(".").lower()
+    host = host.lower()
+    if host.endswith("."):
+        host = host[:-1]
     if not host:
         raise ValueError("empty hostname")
     if ":" in host or is_ip_literal(host):
@@ -186,7 +188,6 @@ def normalize_rule(raw):
     for sep in "/?#":
         if sep in text:
             text = text.split(sep, 1)[0]
-    text = text.rstrip(".")
     wildcard = False
     if text.startswith("*."):
         wildcard = True
@@ -482,7 +483,10 @@ def parse_proxy_request(target, headers, method):
         if parsed.fragment:
             raise ProxyError(400, "fragments are not allowed in proxy requests")
         if host_headers:
-            hhost, hport = parse_host_port(host_headers[0], default_port=80)
+            try:
+                hhost, hport = parse_host_port(host_headers[0], default_port=80)
+            except ValueError as exc:
+                raise ProxyError(400, "invalid Host header") from exc
             if (hhost.lower().rstrip(".") != host.lower().rstrip(".")
                     or hport != port):
                 raise ProxyError(400, "Host header does not match request target")

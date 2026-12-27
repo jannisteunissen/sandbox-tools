@@ -52,15 +52,17 @@ top at /merged."
 the sandbox's changes on top.  Output goes to the current buffer.
 Return the exit status."
   (sandbox-tools--check-idle root)
-  (apply #'call-process "bwrap" nil t nil
-         (sandbox-tools--review-args root command)))
+  (let ((default-directory (file-name-as-directory root)))
+    (apply #'call-process "bwrap" nil t nil
+           (sandbox-tools--review-args root command))))
 
 (defun sandbox-tools--review-with-input (root infile &rest command)
   "Like `sandbox-tools--review', but feed file INFILE to COMMAND's stdin.
 Use this instead of positional arguments when the list can be large."
   (sandbox-tools--check-idle root)
-  (apply #'call-process "bwrap" infile t nil
-         (sandbox-tools--review-args root command)))
+  (let ((default-directory (file-name-as-directory root)))
+    (apply #'call-process "bwrap" infile t nil
+           (sandbox-tools--review-args root command))))
 
 (defun sandbox-tools--exit-ok-p (status &optional max)
   "Non-nil if `call-process' STATUS is an exit code no greater than MAX.
@@ -136,19 +138,52 @@ to symlink paths."
   (seq-some (lambda (part) (string-prefix-p "." part))
             (split-string path "/" t)))
 
+(defun sandbox-tools--symlink-target-safe-p (path target)
+  "Non-nil if symlink TARGET at relative PATH stays inside the project.
+This matches rsync's --safe-links rules: a leading run of \"..\"
+components may climb to the project root, but any other \"..\" is
+rejected, as is climbing above the root."
+  (let ((depth (length (seq-remove
+                        (lambda (part) (equal part "."))
+                        (split-string (or (file-name-directory path) "")
+                                      "/" t))))
+        (leading t)
+        (safe t))
+    (dolist (part (split-string target "/" t))
+      (cond ((equal part "..")
+             (if leading
+                 (progn
+                   (setq depth (1- depth))
+                   (when (< depth 0)
+                     (setq safe nil)))
+               (setq safe nil)))
+            ((equal part ".")
+             (setq leading nil))
+            (t
+             (setq leading nil))))
+    safe))
+
 (defun sandbox-tools--unsafe-symlink-target (root path)
   "Return PATH's target if ROOT's overlay has PATH as an unsafe symlink.
-A symlink is unsafe when it is absolute or resolves outside the
-overlay's upper directory.  Such links are not copied to the host."
+A symlink is unsafe when it is absolute or resolves outside ROOT, either
+lexically or through a symlink that already exists on the host.  Such
+links are not copied to the host."
   (let* ((upper (file-name-as-directory (sandbox-tools--path root "upper")))
-         (link (expand-file-name path upper)))
-    (when (file-symlink-p link)
-      (let ((target (file-symlink-p link)))
+         (link (expand-file-name path upper))
+         (target (file-symlink-p link)))
+    (when target
+      (let* ((root-dir (file-name-as-directory (file-truename root)))
+             (resolved (expand-file-name
+                        target (file-name-directory
+                                (expand-file-name path root)))))
         (unless (and (not (file-name-absolute-p target))
-                     (let ((resolved (file-name-as-directory
-                                      (expand-file-name
-                                       target (file-name-directory link)))))
-                       (string-prefix-p upper resolved)))
+                     (sandbox-tools--symlink-target-safe-p path target)
+                     (string-prefix-p root-dir (file-name-as-directory resolved))
+                     (condition-case nil
+                         (string-prefix-p
+                          root-dir
+                          (file-name-as-directory (file-truename resolved)))
+                       (error nil)))
           target)))))
 
 ;;;; Diff
@@ -186,40 +221,45 @@ hidden paths are moved to the end."
 max=$1; limit=$2
 while IFS= read -r f; do
   r=/real/$f; m=/merged/$f
-  if { [ -d \"$m\" ] && [ ! -L \"$m\" ]; } || \
-     { [ -d \"$r\" ] && [ ! -L \"$r\" ]; }; then
+  case \"$f\" in */) continue ;; esac
+  if [ -d \"$m\" ] && [ ! -L \"$m\" ] && \
+     [ -d \"$r\" ] && [ ! -L \"$r\" ]; then
     continue
   fi
   if [ -L \"$m\" ] || [ -L \"$r\" ]; then
     if [ -L \"$m\" ]; then mt=$(readlink -- \"$m\"); else mt='(not a symlink)'; fi
     if [ -L \"$r\" ]; then rt=$(readlink -- \"$r\"); else rt='(not a symlink)'; fi
     if [ \"$mt\" != \"$rt\" ]; then
-      echo \"--- a/$f\"
-      echo \"+++ b/$f\"
-      echo \"-symlink -> $rt\"
-      echo \"+symlink -> $mt\"
+      printf '%s\\n' \"--- a/$f\" \"+++ b/$f\" \"-symlink -> $rt\" \"+symlink -> $mt\"
     else
-      echo \"# $f: symlink metadata-only change\"
+      printf '# %s: symlink metadata-only change\\n' \"$f\"
     fi
     continue
+  fi
+  if [ -e \"$m\" ] && [ ! -f \"$m\" ]; then
+    printf '# %s: not diffed (not a regular file)\\n' \"$f\"; continue
+  fi
+  if [ -e \"$r\" ] && [ ! -f \"$r\" ]; then
+    printf '# %s: not diffed (not a regular file)\\n' \"$f\"; continue
   fi
   s=$(stat -c %s -- \"$m\" 2>/dev/null || echo 0)
   t=$(stat -c %s -- \"$r\" 2>/dev/null || echo 0)
   if [ \"$s\" -gt \"$max\" ] || [ \"$t\" -gt \"$max\" ]; then
-    echo \"# $f: not diffed ($t -> $s bytes)\"; continue
+    printf '# %s: not diffed (%s -> %s bytes)\\n' \"$f\" \"$t\" \"$s\"; continue
   fi
   diff -uN --no-dereference --label \"a/$f\" --label \"b/$f\" -- \"$r\" \"$m\"
   status=$?
   if [ \"$status\" -eq 0 ]; then
-    echo \"# $f: no textual difference (empty file or metadata-only change)\"
+    printf '# %s: no textual difference (empty file or metadata-only change)\\n' \"$f\"
   elif [ \"$status\" -gt 1 ]; then
-    echo \"# $f: diff failed\"
+    printf '# %s: diff failed\\n' \"$f\"
   fi
 done | head -c \"$limit\"
 "
   "Shell script that diffs each path read from stdin, one per line.
 Its two arguments are the per-file and total size limits.  Directories
-are skipped; symlinks are described without following them.")
+and non-regular files are skipped; symlinks are described without
+following them.")
 
 (defun sandbox-tools--diff-paths (summary)
   "Relative paths named by SUMMARY, minus excluded paths."
@@ -258,12 +298,15 @@ are skipped; symlinks are described without following them.")
   "Fill the *sandbox diff* buffer for ROOT from SUMMARY.
 Return non-nil if there are changes."
   (with-current-buffer (get-buffer-create "*sandbox diff*")
+    ;; The buffer can outlive the project it was created in; call-process
+    ;; needs a valid working directory.
+    (setq default-directory (file-name-as-directory root))
     (let ((inhibit-read-only t)
           changed)
       (remove-overlays)
       (erase-buffer)
       (sandbox-tools--insert-diff root summary)
-      (setq changed (or summary (> (buffer-size) 0)))
+      (setq changed (not (null summary)))
       (goto-char (point-min))
       ;; diff-mode ignores lines starting with "#".
       (when summary
@@ -361,8 +404,10 @@ PATH must end in a slash.  Return an itemized description."
     (unless (sandbox-tools--safe-host-path-p root rel)
       (error "Refusing to create directory %s: resolves outside the project"
              path))
-    ;; A directory item means the host should have a real directory here.
-    (when (file-symlink-p dst)
+    ;; A directory item means the host should have a real directory here,
+    ;; replacing an existing file or symlink if necessary.
+    (when (or (file-symlink-p dst)
+              (and (file-exists-p dst) (not (file-directory-p dst))))
       (delete-file dst))
     (unless (file-directory-p dst)
       (make-directory dst t))
@@ -422,14 +467,15 @@ Return (STATUS . OUTPUT)."
                      (with-temp-file list-file
                        (set-buffer-multibyte nil)
                        (dolist (file files) (insert file "\0")))
-                     (sandbox-tools--capture
-                       (call-process "rsync" nil t nil
-                                     "-aHi" "--no-r" "--no-implied-dirs"
-                                     "--safe-links" "--from0"
-                                     (concat "--files-from=" list-file)
-                                     (file-name-as-directory
-                                      (sandbox-tools--dir root "upper"))
-                                     (file-name-as-directory root))))))
+                     (let ((default-directory (file-name-as-directory root)))
+                       (sandbox-tools--capture
+                         (call-process "rsync" nil t nil
+                                       "-aHi" "--no-r" "--no-implied-dirs"
+                                       "--safe-links" "--from0"
+                                       (concat "--files-from=" list-file)
+                                       (file-name-as-directory
+                                        (sandbox-tools--dir root "upper"))
+                                       (file-name-as-directory root)))))))
               ;; Writing files updates their parent directories' mtimes, so
               ;; restore the selected directory metadata afterwards.
               (if (and (integerp (car file-result))
@@ -677,7 +723,8 @@ is applied the overlay is discarded; otherwise it is kept."
   "Let the user choose which ITEMS from SUMMARY to apply to ROOT."
   (pop-to-buffer (get-buffer-create "*sandbox apply*"))
   (sandbox-tools-select-mode)
-  (setq sandbox-tools--sel-root root
+  (setq default-directory (file-name-as-directory root)
+        sandbox-tools--sel-root root
         sandbox-tools--sel-summary summary
         sandbox-tools--sel-items items)
   (sandbox-tools--sel-refresh))
@@ -695,13 +742,14 @@ is applied the overlay is discarded; otherwise it is kept."
 If REMOVE-RUNTIME is non-nil, also remove the sandbox's HOME and /tmp.
 Remove the project's scratch directory if it becomes empty."
   (sandbox-tools--check-idle root)
-  (dolist (sub (append '("upper" "work")
-                      (when remove-runtime '("tmp" "home"))))
-    (sandbox-tools--delete-tree (sandbox-tools--path root sub)))
-  (let ((path (sandbox-tools--path root "")))
-    (when (and (file-directory-p path)
-               (directory-empty-p path))
-      (ignore-errors (sandbox-tools--delete-tree path)))))
+  (let ((default-directory (file-name-as-directory root)))
+    (dolist (sub (append '("upper" "work")
+                        (when remove-runtime '("tmp" "home"))))
+      (sandbox-tools--delete-tree (sandbox-tools--path root sub)))
+    (let ((path (sandbox-tools--path root "")))
+      (when (and (file-directory-p path)
+                 (directory-empty-p path))
+        (ignore-errors (sandbox-tools--delete-tree path))))))
 
 ;;;###autoload
 (defun sandbox-tools-reset ()

@@ -153,7 +153,9 @@ inside the sandbox."
 
 (defun sandbox-tools--overlap-p (a b)
   "Non-nil if directory A contains B or B contains A."
-  (or (file-in-directory-p a b) (file-in-directory-p b a)))
+  (let ((a (file-name-as-directory (file-truename a)))
+        (b (file-name-as-directory (file-truename b))))
+    (or (string-prefix-p a b) (string-prefix-p b a))))
 
 (defun sandbox-tools--scratch-root ()
   "The scratch directory, with symlinks resolved."

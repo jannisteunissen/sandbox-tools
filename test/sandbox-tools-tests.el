@@ -47,11 +47,11 @@ Binds `root' to the project root (a truename, with trailing slash)."
                    "exit 137 (signal 9)\nx"))))
 
 (ert-deftest sandbox-tools-test-overlap ()
-  ;; `file-in-directory-p' needs the directories to exist.
   (let* ((base (file-name-as-directory (make-temp-file "sandbox-test" t)))
          (b (expand-file-name "b/" base))
          (c (expand-file-name "b/c/" base))
-         (d (expand-file-name "d/" base)))
+         (d (expand-file-name "d/" base))
+         (missing (expand-file-name "missing/" base)))
     (unwind-protect
         (progn
           (make-directory c t)
@@ -59,7 +59,9 @@ Binds `root' to the project root (a truename, with trailing slash)."
           (should (sandbox-tools--overlap-p b c))
           (should (sandbox-tools--overlap-p c b))
           (should (sandbox-tools--overlap-p b b))
-          (should-not (sandbox-tools--overlap-p b d)))
+          (should (sandbox-tools--overlap-p b (expand-file-name "new/" b)))
+          (should-not (sandbox-tools--overlap-p b d))
+          (should-not (sandbox-tools--overlap-p b missing)))
       (delete-directory base t))))
 
 (ert-deftest sandbox-tools-test-root ()
@@ -184,8 +186,18 @@ Binds `root' to the project root (a truename, with trailing slash)."
                   "except np.ProxyError as exc:\n"
                   "    assert exc.status == 400\n"
                   "try:\n"
+                  "    np.parse_proxy_request('http://example.com/', [('Host', 'bad:port')], 'GET')\n"
+                  "    raise AssertionError('bad Host header accepted')\n"
+                  "except np.ProxyError as exc:\n"
+                  "    assert exc.status == 400\n"
+                  "try:\n"
                   "    np.normalize_rule('\\uff11.\\uff12.\\uff13.\\uff14')\n"
                   "    raise AssertionError('unicode IP rule accepted')\n"
+                  "except ValueError:\n"
+                  "    pass\n"
+                  "try:\n"
+                  "    np.normalize_rule('example.com..')\n"
+                  "    raise AssertionError('multiple trailing dots accepted')\n"
                   "except ValueError:\n"
                   "    pass\n"
                   "np.resolve_vetted = lambda host, port: []\n"
@@ -583,13 +595,29 @@ Binds `calls' to a list of (COMMAND NETWORK) for each run, oldest first."
       (should (equal (sandbox-tools-tests--run-command
                       "curl x" t '("pypi.org"))
                      "mock result"))
+      (should (equal (sandbox-tools-tests--run-command "ls" nil :json-false)
+                     "mock result"))
+      (should (equal (sandbox-tools-tests--run-command "ls" t :json-false)
+                     "mock result"))
+      (should (equal (sandbox-tools-tests--run-command "ls" nil :null)
+                     "mock result"))
+      (should (equal (sandbox-tools-tests--run-command "ls" nil [])
+                     "mock result"))
+      (should (equal (sandbox-tools-tests--run-command
+                      "curl x" nil ["pypi.org" "files.pythonhosted.org:443"])
+                     "mock result"))
       (should (equal calls
                      '(("ls" nil)
                        ("ls" nil)
                        ("ls" nil)
                        ("curl x" t)
                        ("curl x" ("pypi.org" "files.pythonhosted.org:443"))
-                       ("curl x" ("pypi.org"))))))))
+                       ("curl x" ("pypi.org"))
+                       ("ls" nil)
+                       ("ls" t)
+                       ("ls" nil)
+                       ("ls" nil)
+                       ("curl x" ("pypi.org" "files.pythonhosted.org:443"))))))))
 
 (ert-deftest sandbox-tools-test-run-command-bad-args ()
   "Bad arguments are reported through the callback."
@@ -597,6 +625,11 @@ Binds `calls' to a list of (COMMAND NETWORK) for each run, oldest first."
     (sandbox-tools-tests--with-mock-run
       (dolist (command '(nil 42 ["ls"]))
         (let ((result (sandbox-tools-tests--run-command command)))
+          (should (stringp result))
+          (should-not (equal result "mock result"))))
+      (dolist (args '(("ls" nil "pypi.org") ("ls" nil 42)
+                      ("ls" nil t) ("ls" nil [1])))
+        (let ((result (apply #'sandbox-tools-tests--run-command args)))
           (should (stringp result))
           (should-not (equal result "mock result"))))
       (should-not calls))))
@@ -702,6 +735,95 @@ Binds `calls' to a list of (COMMAND NETWORK) for each run, oldest first."
       (with-current-buffer "*sandbox diff*"
         (should (string-match-p "\\+symlink -> target.txt" (buffer-string)))
         (should-not (string-match-p "diff failed" (buffer-string)))))))
+
+(ert-deftest sandbox-tools-test-unsafe-symlink-targets ()
+  "Symlinks escaping the project, directly or via host links, are unsafe."
+  (sandbox-tools-tests--with-bwrap
+    (let ((outside (file-name-as-directory (make-temp-file "sandbox-outside" t))))
+      (unwind-protect
+          (progn
+            (sandbox-tools-tests--write "target.txt" "ok\n")
+            (make-directory (expand-file-name "sub" root))
+            (with-temp-file (expand-file-name "file" outside) (insert "x\n"))
+            (make-symbolic-link outside (expand-file-name "host-link" root))
+            (should (equal (sandbox-tools-tests--run
+                            (concat "ln -s host-link/file escape-link; "
+                                    "ln -s ../target.txt top-link; "
+                                    "ln -s ../target.txt sub/up-link"))
+                           "exit 0\n"))
+            (let* ((summary (sandbox-tools--summary root))
+                   (items (sandbox-tools--build-plan summary root))
+                   (selected-p
+                    (lambda (path)
+                      (sandbox-tools-item-selected
+                       (seq-find (lambda (item)
+                                   (equal (sandbox-tools-item-path item) path))
+                                 items)))))
+              (should-not (funcall selected-p "escape-link"))
+              (should-not (funcall selected-p "top-link"))
+              (should (funcall selected-p "sub/up-link"))
+              ;; Selecting an unsafe link blocks the whole apply.
+              (dolist (item items)
+                (setf (sandbox-tools-item-selected item) t))
+              (should-error (sandbox-tools--apply-plan root summary items)
+                            :type 'user-error)))
+        (delete-directory outside t)))))
+
+(ert-deftest sandbox-tools-test-diff-skips-special-files ()
+  "Diffing a FIFO does not block and reports it as not a regular file."
+  (sandbox-tools-tests--with-bwrap
+    (sandbox-tools-tests--write "a.txt" "a\n")
+    (should (equal (sandbox-tools-tests--run "mkfifo pipe; echo b > b.txt")
+                   "exit 0\n"))
+    (let ((summary (sandbox-tools--summary root)))
+      (should (member "cS+++++++++ pipe" summary))
+      (sandbox-tools--diff root summary)
+      (with-current-buffer "*sandbox diff*"
+        (should (string-match-p "pipe: not diffed (not a regular file)"
+                                (buffer-string)))
+        (should (string-match-p "\\+b" (buffer-string)))))))
+
+(ert-deftest sandbox-tools-test-diff-type-change-to-symlink ()
+  "A directory replaced by a symlink is diffed as a symlink change."
+  (sandbox-tools-tests--with-bwrap
+    (make-directory (expand-file-name "d" root))
+    (sandbox-tools-tests--write "d/f" "x\n")
+    (should (equal (sandbox-tools-tests--run "rm -r d; ln -s target d")
+                   "exit 0\n"))
+    (let ((summary (sandbox-tools--summary root)))
+      (should (member "cL+++++++++ d" summary))
+      (sandbox-tools--diff root summary)
+      (with-current-buffer "*sandbox diff*"
+        (should (string-match-p "\\+symlink -> target" (buffer-string)))))))
+
+(ert-deftest sandbox-tools-test-apply-type-changes ()
+  "Apply can replace a file with a directory and vice versa."
+  (sandbox-tools-tests--with-bwrap
+    (sandbox-tools-tests--write "file-to-dir" "old\n")
+    (make-directory (expand-file-name "dir-to-file" root))
+    (sandbox-tools-tests--write "dir-to-file/f" "old\n")
+    (should (equal (sandbox-tools-tests--run
+                    (concat "rm file-to-dir; mkdir file-to-dir; "
+                            "echo new > file-to-dir/z; "
+                            "rm -r dir-to-file; echo new > dir-to-file"))
+                   "exit 0\n"))
+    (let* ((summary (sandbox-tools--summary root))
+           (items (sandbox-tools--build-plan summary root)))
+      (cl-letf (((symbol-function 'sandbox-tools--confirm-deletions)
+                 (lambda (_deletions) t)))
+        (sandbox-tools--apply-plan root summary items))
+      (should (file-directory-p (expand-file-name "file-to-dir" root)))
+      (should (equal (with-temp-buffer
+                       (insert-file-contents
+                        (expand-file-name "file-to-dir/z" root))
+                       (buffer-string))
+                     "new\n"))
+      (should-not (file-directory-p (expand-file-name "dir-to-file" root)))
+      (should (equal (with-temp-buffer
+                       (insert-file-contents
+                        (expand-file-name "dir-to-file" root))
+                       (buffer-string))
+                     "new\n")))))
 
 (ert-deftest sandbox-tools-test-apply-symlinks-metadata-dirs ()
   "Apply copies safe symlinks, modes and empty directories."

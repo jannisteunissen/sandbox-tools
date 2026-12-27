@@ -44,6 +44,14 @@ An async gptel tool must always call its callback, or the request hangs."
 
 ;;;; run_command
 
+(defun sandbox-tools--domain-arg (domains)
+  "Normalize the DOMAINS tool argument.
+Return nil for an absent, JSON null or JSON false value, a list for an
+array, and any other value unchanged so the caller can reject it."
+  (cond ((memq domains '(nil :null :json-false)) nil)
+        ((vectorp domains) (append domains nil))
+        (t domains)))
+
 (gptel-make-tool
  :name "run_command" :category "sandbox" :async t :include t :confirm nil
  :description "Run a bash command in the sandbox (cwd: /workspace).
@@ -65,27 +73,26 @@ for example [\"pypi.org\"]. Implies network=true."))
  :function
  (lambda (cb command &optional network domains &rest _)
    (sandbox-tools--with-cb cb
-     (let ((command (sandbox-tools--string-arg "command" command)))
-       (sandbox-tools--run cb command
-                           (or domains
-                               (and (sandbox-tools--true-p network) t)))))))
+     (let* ((command (sandbox-tools--string-arg "command" command))
+            (domains (sandbox-tools--domain-arg domains))
+            (network (cond ((null domains)
+                            (and (sandbox-tools--true-p network) t))
+                           ((and (listp domains)
+                                 (seq-every-p #'stringp domains))
+                            domains)
+                           (t (user-error
+                               "Invalid argument `domains': expected an array of strings, got %S"
+                               domains)))))
+       (sandbox-tools--run cb command network)))))
 
 ;;;; edit_file
 
-(defconst sandbox-tools--dir
-  (file-name-directory
-   (or load-file-name
-       (bound-and-true-p byte-compile-current-file)
-       (locate-library "sandbox-tools-tools")
-       buffer-file-name
-       (error "sandbox-tools: cannot locate library directory")))
-  "Directory containing sandbox-tools-tools.el and its helper scripts.")
-
 (defun sandbox-tools--script-source (file)
   "Return the contents of FILE, found next to this library."
-  (let ((path (expand-file-name file sandbox-tools--dir)))
-    (unless (file-readable-p path)
-      (error "sandbox-tools: missing helper script %s" path))
+  (let ((path (and sandbox-tools--install-dir
+                   (expand-file-name file sandbox-tools--install-dir))))
+    (unless (and path (file-readable-p path))
+      (error "sandbox-tools: missing helper script %s" file))
     (with-temp-buffer
       (insert-file-contents path)
       (buffer-string))))
