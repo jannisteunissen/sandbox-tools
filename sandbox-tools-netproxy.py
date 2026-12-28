@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Filtering HTTP proxy and sandbox relay for sandbox-tools.
 
-This helper has two modes, both using only the Python standard library:
+This helper has three modes, all using only the Python standard library:
 
   proxy  Runs on the host, listens on a Unix socket that is bind-mounted
          into the sandbox, and acts as an HTTP/HTTPS proxy.  Only hostnames
@@ -12,6 +12,9 @@ This helper has two modes, both using only the Python standard library:
   relay  Runs inside the sandbox, listens on 127.0.0.1 and forwards to the
          proxy's Unix socket.  This lets ordinary programs use the usual
          HTTP_PROXY/HTTPS_PROXY environment variables.
+
+  check  Validates declared domain entries against the allowlists and
+         reports which ones are not yet allowed.
 
 The proxy must not be reachable without the relay: the sandbox has its own
 network namespace with no route to anything except its loopback interface.
@@ -175,11 +178,11 @@ def parse_host_port(text, default_port=None, require_port=False):
     return host, port
 
 
-def normalize_rule(raw):
+def normalize_rule(raw, allow_wildcard=True):
     """Parse a whitelist entry into (HOST, WILDCARD, PORT_or_None).
 
     Return None for blank/comment lines.  Raise ValueError for malformed
-    entries.
+    entries or wildcards when ALLOW_WILDCARD is false.
     """
     text = strip_entry(raw)
     if text is None:
@@ -192,6 +195,8 @@ def normalize_rule(raw):
             text = text.split(sep, 1)[0]
     wildcard = False
     if text.startswith("*."):
+        if not allow_wildcard:
+            raise ValueError("wildcards are not allowed here")
         wildcard = True
         text = text[2:]
     elif "*" in text:
@@ -345,6 +350,39 @@ class Policy:
         return host, infos
 
 
+def load_rules(rule_files, inline_entries):
+    """Return parsed rules from RULE_FILES and INLINE_ENTRIES.
+
+    Raise ValueError for unreadable or symlinked files and malformed entries.
+    """
+    rules = []
+    for path in rule_files:
+        if os.path.islink(path):
+            raise ValueError(f"refusing symlinked whitelist file: {path}")
+        try:
+            with open(path, encoding="utf-8") as handle:
+                lines = list(handle)
+        except (OSError, UnicodeError) as exc:
+            raise ValueError(f"could not read whitelist file {path}: {exc}") from exc
+        for lineno, line in enumerate(lines, 1):
+            try:
+                rule = normalize_rule(line)
+            except ValueError as exc:
+                raise ValueError(
+                    f"{path}:{lineno}: invalid whitelist entry: {exc}"
+                ) from exc
+            if rule:
+                rules.append(rule)
+    for entry in inline_entries:
+        try:
+            rule = normalize_rule(entry)
+        except ValueError as exc:
+            raise ValueError(f"invalid whitelist entry {entry!r}: {exc}") from exc
+        if rule:
+            rules.append(rule)
+    return rules
+
+
 def read_headers(conn, limit=65536):
     """Read an HTTP header block.  Return (headers_bytes, leftover) or None."""
     data = b""
@@ -447,9 +485,8 @@ def find_header(headers, wanted):
     return [value for name, value in headers if name.lower() == wanted]
 
 
-def parse_proxy_request(target, headers, _method=None):
-    """Return (host, port, path) for a non-CONNECT proxy request.
-    _METHOD is accepted for backwards compatibility and ignored."""
+def parse_proxy_request(target, headers):
+    """Return (host, port, path) for a non-CONNECT proxy request."""
     host_headers = find_header(headers, "host")
     if len(host_headers) > 1:
         raise ProxyError(400, "multiple Host headers")
@@ -495,7 +532,7 @@ def parse_proxy_request(target, headers, _method=None):
     else:
         raise ProxyError(400, "unsupported proxy request target")
 
-    return host, port, path, host_headers
+    return host, port, path
 
 
 class ProxyHandler(socketserver.StreamRequestHandler):
@@ -551,7 +588,7 @@ class ProxyHandler(socketserver.StreamRequestHandler):
             remote.close()
 
     def _handle_http(self, conn, method, target, headers, leftover):
-        host, port, path, _host_headers = parse_proxy_request(target, headers)
+        host, port, path = parse_proxy_request(target, headers)
         host, infos = self.server.policy.authorize(host, port)
         remote = connect_vetted(infos, port)
         try:
@@ -584,26 +621,44 @@ class ThreadingUnixServer(socketserver.ThreadingMixIn,
     allow_reuse_address = True
 
 
+def run_check(args):
+    """Validate declared entries and report whether the policy allows them."""
+    try:
+        policy = Policy(load_rules(args.rules, args.allow))
+        results = []
+        for raw in args.entries:
+            try:
+                rule = normalize_rule(raw, allow_wildcard=False)
+            except ValueError as exc:
+                raise ValueError(f"invalid domain {raw!r}: {exc}") from exc
+            if rule is None:
+                raise ValueError(f"invalid domain {raw!r}: empty domain")
+            host, _wildcard, port = rule
+            reason = blocked_name_reason(host)
+            if reason:
+                raise ValueError(f"refusing {raw!r}: {reason}")
+            if port is not None:
+                allowed = policy.allows(host, port)
+            else:
+                allowed = (policy.allows(host, 80)
+                           and policy.allows(host, 443))
+            results.append(("allowed" if allowed else "missing",
+                            format_rule(rule)))
+    except ValueError as exc:
+        print(f"sandbox-tools-netproxy: {exc}", file=sys.stderr)
+        return 2
+    for status, entry in results:
+        print(f"{status}\t{entry}")
+    return 0
+
+
 def run_proxy(args):
     """Run the host-side filtering proxy."""
-    rules = []
-    if args.rules:
-        try:
-            with open(args.rules, encoding="utf-8") as handle:
-                for lineno, line in enumerate(handle, 1):
-                    try:
-                        rule = normalize_rule(line)
-                    except ValueError as exc:
-                        print(f"invalid whitelist entry on line {lineno}: {exc}",
-                              file=sys.stderr)
-                        return 2
-                    if rule:
-                        rules.append(rule)
-        except OSError as exc:
-            print(f"could not read rules file: {exc}", file=sys.stderr)
-            return 2
-
-    policy = Policy(rules)
+    try:
+        policy = Policy(load_rules(args.rules, args.allow))
+    except ValueError as exc:
+        print(f"sandbox-tools-netproxy: {exc}", file=sys.stderr)
+        return 2
     if args.ready_file:
         try:
             os.unlink(args.ready_file)
@@ -673,6 +728,13 @@ def run_relay(args):
         server.server_close()
 
 
+def add_rule_args(parser):
+    parser.add_argument("--rules", action="append", default=[],
+                        help="whitelist file (repeatable)")
+    parser.add_argument("--allow", action="append", default=[],
+                        help="inline whitelist entry (repeatable)")
+
+
 def build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="mode", required=True)
@@ -680,10 +742,16 @@ def build_parser():
     proxy = sub.add_parser("proxy", help="host-side filtering HTTP proxy")
     proxy.add_argument("--socket", required=True,
                        help="Unix socket to listen on")
-    proxy.add_argument("--rules", help="file with one whitelist entry per line")
+    add_rule_args(proxy)
     proxy.add_argument("--ready-file",
                        help="write this file once the socket is listening")
     proxy.set_defaults(func=run_proxy)
+
+    check = sub.add_parser("check", help="check declared domains")
+    add_rule_args(check)
+    check.add_argument("entries", nargs="*",
+                       help="declared host[:port] entries")
+    check.set_defaults(func=run_check)
 
     relay = sub.add_parser("relay", help="sandbox TCP-to-Unix relay")
     relay.add_argument("--listen", required=True,

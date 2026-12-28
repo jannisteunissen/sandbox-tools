@@ -127,35 +127,35 @@ Binds `root' to the project root (a truename, with trailing slash)."
     (let ((sandbox-tools-cache-binds `((,root . "/cache"))))
       (should-error (sandbox-tools--bind-args root nil) :type 'user-error))))
 
-(ert-deftest sandbox-tools-test-network-whitelist-parse ()
-  (should (equal (sandbox-tools--normalize-domain-entry "Example.COM." t)
-                 "example.com"))
-  (should (equal (sandbox-tools--normalize-domain-entry
-                  "https://pypi.org/simple/" t)
-                 "pypi.org"))
-  (should (equal (sandbox-tools--normalize-domain-entry "gitlab.com:443" t)
-                 "gitlab.com:443"))
-  (should (equal (sandbox-tools--normalize-domain-entry "*.example.com" t)
-                 "*.example.com"))
-  (should-error (sandbox-tools--normalize-domain-entry "127.0.0.1" t)
-                :type 'user-error)
-  (should-error (sandbox-tools--normalize-domain-entry "foo bar" t)
-                :type 'user-error)
-  (should-error (sandbox-tools--normalize-domain-entry "*.com" t)
-                :type 'user-error)
-  (should-error (sandbox-tools--normalize-domain-entry "example.com:0" t)
-                :type 'user-error)
-  (should (sandbox-tools--network-domain-match-p
-           "a.b.example.com" 443 "*.example.com"))
-  (should-not (sandbox-tools--network-domain-match-p
-               "example.com" 443 "*.example.com"))
-  (should-not (sandbox-tools--network-domain-match-p
-               "badexample.com" 443 "*.example.com"))
-  (should (sandbox-tools--network-domain-match-p "pypi.org" 443 "pypi.org"))
-  (should (sandbox-tools--network-domain-match-p "pypi.org" 80 "pypi.org"))
-  (should-not (sandbox-tools--network-domain-match-p "pypi.org" 22 "pypi.org"))
-  (should (sandbox-tools--network-domain-match-p
-           "pypi.org" 8443 "pypi.org:8443")))
+(ert-deftest sandbox-tools-test-network-check ()
+  "Declared domains are normalized and checked by the Python helper."
+  (skip-unless (executable-find "python3"))
+  (sandbox-tools-tests--with-project
+    (let ((sandbox-tools-network-whitelist nil))
+      (with-temp-file (expand-file-name ".sandbox-whitelist" root)
+        (insert "# comment\n*.example.com\ngitlab.com:443\n"))
+      (should (equal (sandbox-tools--network-check
+                      root '("Example.COM."
+                             "https://pypi.org/simple/"
+                             "a.b.example.com"
+                             "gitlab.com:443"))
+                     '(("missing" . "example.com")
+                       ("missing" . "pypi.org")
+                       ("allowed" . "a.b.example.com")
+                       ("allowed" . "gitlab.com:443"))))
+      ;; Local hosts, IP literals, wildcards and malformed entries fail.
+      (dolist (entry '("localhost" "10.0.0.1" "*.example.com"
+                       "example.com:0" "foo bar"))
+        (should-error (sandbox-tools--network-check root (list entry))
+                      :type 'user-error))
+      ;; Global whitelist entries are honored and passed to the helper.
+      (let ((sandbox-tools-network-whitelist '("pypi.org")))
+        (should (equal (sandbox-tools--network-rule-args root)
+                       (list "--rules"
+                             (expand-file-name ".sandbox-whitelist" root)
+                             "--allow=pypi.org")))
+        (should (equal (sandbox-tools--network-check root '("pypi.org"))
+                       '(("allowed" . "pypi.org"))))))))
 
 (ert-deftest sandbox-tools-test-netproxy-policy ()
   "The Python helper's rule parsing and private-address checks agree."
@@ -181,12 +181,30 @@ Binds `root' to the project root (a truename, with trailing slash)."
                   "assert np.blocked_name_reason('127.0.0.1')\n"
                   "assert not np.blocked_name_reason('pypi.org')\n"
                   "try:\n"
-                  "    np.parse_proxy_request('http://example.com:0/', [], 'GET')\n"
+                  "    np.normalize_rule('*.example.com', allow_wildcard=False)\n"
+                  "    raise AssertionError('wildcard accepted when disallowed')\n"
+                  "except ValueError:\n"
+                  "    pass\n"
+                  "import os, tempfile\n"
+                  "with tempfile.TemporaryDirectory() as d:\n"
+                  "    p = os.path.join(d, 'rules')\n"
+                  "    with open(p, 'w') as f: f.write('pypi.org\\n')\n"
+                  "    assert np.load_rules([p], ['example.com:443']) == [\n"
+                  "        ('pypi.org', False, None), ('example.com', False, 443)]\n"
+                  "    link = p + '.link'\n"
+                  "    os.symlink(p, link)\n"
+                  "    try:\n"
+                  "        np.load_rules([link], [])\n"
+                  "        raise AssertionError('symlinked rules accepted')\n"
+                  "    except ValueError:\n"
+                  "        pass\n"
+                  "try:\n"
+                  "    np.parse_proxy_request('http://example.com:0/', [])\n"
                   "    raise AssertionError('port 0 accepted')\n"
                   "except np.ProxyError as exc:\n"
                   "    assert exc.status == 400\n"
                   "try:\n"
-                  "    np.parse_proxy_request('http://example.com/', [('Host', 'bad:port')], 'GET')\n"
+                  "    np.parse_proxy_request('http://example.com/', [('Host', 'bad:port')])\n"
                   "    raise AssertionError('bad Host header accepted')\n"
                   "except np.ProxyError as exc:\n"
                   "    assert exc.status == 400\n"
@@ -213,44 +231,104 @@ Binds `root' to the project root (a truename, with trailing slash)."
     (should (eq 0 (call-process "python3" nil nil nil "-c" script helper)))))
 
 (ert-deftest sandbox-tools-test-network-prepare ()
+  (skip-unless (executable-find "python3"))
   (sandbox-tools-tests--with-project
-    (let ((sandbox-tools-network-whitelist nil))
-      (should-not (sandbox-tools--network-prepare root "cmd" nil))
-      (should (eq (sandbox-tools--network-prepare root "cmd" t) t))
+    (let* ((sandbox-tools-network-whitelist nil)
+           (file (expand-file-name ".sandbox-whitelist" root)))
+      (should-not (sandbox-tools--network-prepare root nil))
+      (should (eq (sandbox-tools--network-prepare root t) t))
+      ;; Approval creates the project whitelist if it does not exist.
+      (cl-letf (((symbol-function 'y-or-n-p) (lambda (&rest _) t)))
+        (should (eq (sandbox-tools--network-prepare root '("First.Example.")) t)))
+      (should (equal (with-temp-buffer
+                       (insert-file-contents file)
+                       (buffer-string))
+                     "first.example\n"))
       ;; A project whitelist entry covers standard web ports.
-      (with-temp-file (expand-file-name ".sandbox-whitelist" root)
+      (with-temp-file file
         (insert "# comment\nexample.com\n"))
       (cl-letf (((symbol-function 'y-or-n-p)
                  (lambda (&rest _) (error "should not prompt"))))
-        (should (eq (sandbox-tools--network-prepare
-                     root "cmd" '("example.com"))
-                    t)))
-      ;; Declared domains outside the whitelist are approved per command.
+        (should (eq (sandbox-tools--network-prepare root '("example.com")) t)))
+      ;; Approved domains are appended to the project whitelist, preserving
+      ;; existing entries and comments.
+      (let ((prompts 0))
+        (cl-letf (((symbol-function 'y-or-n-p)
+                   (lambda (prompt)
+                     (setq prompts (1+ prompts))
+                     (should (string-match-p "pypi.org" prompt))
+                     (should (string-match-p "project's whitelist" prompt))
+                     t)))
+          (should (eq (sandbox-tools--network-prepare
+                       root '("pypi.org:443" "pypi.org:443"))
+                      t))
+          (should (= prompts 1))))
+      (should (equal (with-temp-buffer
+                       (insert-file-contents file)
+                       (buffer-string))
+                     "# comment\nexample.com\npypi.org:443\n"))
+      ;; Saved entries cover later requests without prompting.
       (cl-letf (((symbol-function 'y-or-n-p)
-                 (lambda (prompt)
-                   (should (string-match-p "pypi.org" prompt))
-                   t)))
-        (should (equal (sandbox-tools--network-prepare
-                        root "cmd" '("pypi.org:443"))
-                       '("pypi.org:443"))))
-      ;; A denial stops the command.
+                 (lambda (&rest _) (error "should not prompt"))))
+        (should (eq (sandbox-tools--network-prepare root '("pypi.org:443")) t)))
+      ;; A denial stops the command and leaves the whitelist unchanged.
       (cl-letf (((symbol-function 'y-or-n-p) (lambda (&rest _) nil)))
-        (should-error (sandbox-tools--network-prepare root "cmd" '("pypi.org"))
+        (should-error (sandbox-tools--network-prepare root '("other.org"))
                       :type 'user-error))
-      ;; Approvals are not written to the project whitelist.
-      (should (equal (sandbox-tools--network-read-project-whitelist root)
-                     '("example.com")))
+      (should-not (string-match-p
+                   "other.org"
+                   (with-temp-buffer
+                     (insert-file-contents file)
+                     (buffer-string))))
       ;; Local hostnames, IP literals and malformed requests are refused.
       (cl-letf (((symbol-function 'y-or-n-p)
                  (lambda (&rest _) (error "should not prompt"))))
-        (should-error (sandbox-tools--network-prepare root "cmd" '("localhost"))
+        (should-error (sandbox-tools--network-prepare root '("localhost"))
                       :type 'user-error)
-        (should-error (sandbox-tools--network-prepare root "cmd" '("10.0.0.1"))
+        (should-error (sandbox-tools--network-prepare root '("10.0.0.1"))
                       :type 'user-error)
-        (should-error (sandbox-tools--network-prepare root "cmd" 42)
+        (should-error (sandbox-tools--network-prepare root 42)
                       :type 'user-error)
-        (should-error (sandbox-tools--network-prepare root "cmd" "pypi.org")
+        (should-error (sandbox-tools--network-prepare root "pypi.org")
                       :type 'user-error)))))
+
+(ert-deftest sandbox-tools-test-network-whitelist-safety ()
+  "Symlinked and unsaved whitelist files are never modified."
+  (skip-unless (executable-find "python3"))
+  (sandbox-tools-tests--with-project
+    (let* ((sandbox-tools-network-whitelist nil)
+           (file (expand-file-name ".sandbox-whitelist" root))
+           (real (expand-file-name "real-whitelist" root)))
+      ;; A symlinked whitelist file is refused.
+      (with-temp-file real
+        (insert "example.com\n"))
+      (make-symbolic-link real file)
+      (should-error (sandbox-tools--network-check root '("example.com"))
+                    :type 'user-error)
+      (should-error (sandbox-tools--network-prepare root '("pypi.org"))
+                    :type 'user-error)
+      (delete-file file)
+      ;; Unsaved edits in a visiting buffer are never overwritten.
+      (with-temp-file file
+        (insert "example.com\n"))
+      (let ((buf (find-file-noselect file)))
+        (unwind-protect
+            (progn
+              (with-current-buffer buf
+                (goto-char (point-max))
+                (insert "# unsaved\n")
+                (set-buffer-modified-p t))
+              (cl-letf (((symbol-function 'y-or-n-p) (lambda (&rest _) t)))
+                (should-error (sandbox-tools--network-prepare
+                               root '("pypi.org"))
+                              :type 'user-error))
+              (should (equal (with-temp-buffer
+                               (insert-file-contents file)
+                               (buffer-string))
+                             "example.com\n")))
+          (with-current-buffer buf
+            (set-buffer-modified-p nil))
+          (kill-buffer buf))))))
 
 ;;;; Tests that run bwrap
 ;;
@@ -689,15 +767,16 @@ Binds `calls' to a list of (COMMAND NETWORK) for each run, oldest first."
 
 (ert-deftest sandbox-tools-test-item-parsing ()
   "Itemized lines keep spaces, including trailing ones, in file names."
-  (should (equal (sandbox-tools--item "*deleting   old name ")
-                 '("old name " . delete)))
-  (should (equal (sandbox-tools--item ">f+++++++++ new name ")
-                 '("new name " . change)))
-  (should (equal (sandbox-tools--item "cL+++++++++ rel-link")
-                 '("rel-link" . change)))
-  (should (equal (sandbox-tools--item ".f...p..... script")
-                 '("script" . change)))
-  (should-not (sandbox-tools--item "sending incremental file list")))
+  (pcase-dolist (`(,line ,path ,kind)
+                 '(("*deleting   old name " "old name " delete)
+                   (">f+++++++++ new name " "new name " change)
+                   ("cL+++++++++ rel-link" "rel-link" change)
+                   (".f...p..... script" "script" change)))
+    (let ((item (sandbox-tools--parse-item line)))
+      (should (equal (sandbox-tools-item-line item) line))
+      (should (equal (sandbox-tools-item-path item) path))
+      (should (eq (sandbox-tools-item-kind item) kind))))
+  (should-not (sandbox-tools--parse-item "sending incremental file list")))
 
 (ert-deftest sandbox-tools-test-summary-symlinks-and-metadata ()
   "Summary keeps symlink changes and metadata-only changes."
@@ -711,27 +790,27 @@ Binds `calls' to a list of (COMMAND NETWORK) for each run, oldest first."
                             "ln -s /etc/passwd abs-link; "
                             "echo x > 'space file'; echo y > 'trail '"))
                    "exit 0\n"))
-    (let ((summary (sandbox-tools--summary root)))
-      (should (member "cL+++++++++ rel-link" summary))
-      (should (member "cL+++++++++ abs-link" summary))
-      (should (member ">f+++++++++ space file" summary))
-      (should (member ">f+++++++++ trail " summary))
-      (should (member "cd+++++++++ empty-dir/" summary))
+    (let* ((items (sandbox-tools--summary-items root))
+           (lines (mapcar #'sandbox-tools-item-line items)))
+      (should (member "cL+++++++++ rel-link" lines))
+      (should (member "cL+++++++++ abs-link" lines))
+      (should (member ">f+++++++++ space file" lines))
+      (should (member ">f+++++++++ trail " lines))
+      (should (member "cd+++++++++ empty-dir/" lines))
       (should (seq-some (lambda (line)
                           (and (string-prefix-p ".f" line)
                                (string-suffix-p " keep.txt" line)))
-                        summary))
-      (let ((items (sandbox-tools--build-plan summary root)))
-        (should-not (sandbox-tools-item-selected
-                     (seq-find (lambda (item)
-                                 (equal (sandbox-tools-item-path item) "abs-link"))
-                               items)))
-        (should (sandbox-tools-item-selected
-                 (seq-find (lambda (item)
-                             (equal (sandbox-tools-item-path item) "rel-link"))
-                           items))))
+                        lines))
+      (should-not (sandbox-tools-item-selected
+                   (seq-find (lambda (item)
+                               (equal (sandbox-tools-item-path item) "abs-link"))
+                             items)))
+      (should (sandbox-tools-item-selected
+               (seq-find (lambda (item)
+                           (equal (sandbox-tools-item-path item) "rel-link"))
+                         items)))
       ;; The diff shows symlink target changes instead of failing.
-      (sandbox-tools--diff root summary)
+      (sandbox-tools--diff root items)
       (with-current-buffer "*sandbox diff*"
         (should (string-match-p "\\+symlink -> target.txt" (buffer-string)))
         (should-not (string-match-p "diff failed" (buffer-string)))))))
@@ -751,8 +830,7 @@ Binds `calls' to a list of (COMMAND NETWORK) for each run, oldest first."
                                     "ln -s ../target.txt top-link; "
                                     "ln -s ../target.txt sub/up-link"))
                            "exit 0\n"))
-            (let* ((summary (sandbox-tools--summary root))
-                   (items (sandbox-tools--build-plan summary root))
+            (let* ((items (sandbox-tools--summary-items root))
                    (selected-p
                     (lambda (path)
                       (sandbox-tools-item-selected
@@ -765,7 +843,7 @@ Binds `calls' to a list of (COMMAND NETWORK) for each run, oldest first."
               ;; Selecting an unsafe link blocks the whole apply.
               (dolist (item items)
                 (setf (sandbox-tools-item-selected item) t))
-              (should-error (sandbox-tools--apply-plan root summary items)
+              (should-error (sandbox-tools--apply-plan root items)
                             :type 'user-error)))
         (delete-directory outside t)))))
 
@@ -775,9 +853,10 @@ Binds `calls' to a list of (COMMAND NETWORK) for each run, oldest first."
     (sandbox-tools-tests--write "a.txt" "a\n")
     (should (equal (sandbox-tools-tests--run "mkfifo pipe; echo b > b.txt")
                    "exit 0\n"))
-    (let ((summary (sandbox-tools--summary root)))
-      (should (member "cS+++++++++ pipe" summary))
-      (sandbox-tools--diff root summary)
+    (let* ((items (sandbox-tools--summary-items root))
+           (lines (mapcar #'sandbox-tools-item-line items)))
+      (should (member "cS+++++++++ pipe" lines))
+      (sandbox-tools--diff root items)
       (with-current-buffer "*sandbox diff*"
         (should (string-match-p "pipe: not diffed (not a regular file)"
                                 (buffer-string)))
@@ -790,9 +869,10 @@ Binds `calls' to a list of (COMMAND NETWORK) for each run, oldest first."
     (sandbox-tools-tests--write "d/f" "x\n")
     (should (equal (sandbox-tools-tests--run "rm -r d; ln -s target d")
                    "exit 0\n"))
-    (let ((summary (sandbox-tools--summary root)))
-      (should (member "cL+++++++++ d" summary))
-      (sandbox-tools--diff root summary)
+    (let* ((items (sandbox-tools--summary-items root))
+           (lines (mapcar #'sandbox-tools-item-line items)))
+      (should (member "cL+++++++++ d" lines))
+      (sandbox-tools--diff root items)
       (with-current-buffer "*sandbox diff*"
         (should (string-match-p "\\+symlink -> target" (buffer-string)))))))
 
@@ -807,11 +887,10 @@ Binds `calls' to a list of (COMMAND NETWORK) for each run, oldest first."
                             "echo new > file-to-dir/z; "
                             "rm -r dir-to-file; echo new > dir-to-file"))
                    "exit 0\n"))
-    (let* ((summary (sandbox-tools--summary root))
-           (items (sandbox-tools--build-plan summary root)))
+    (let ((items (sandbox-tools--summary-items root)))
       (cl-letf (((symbol-function 'sandbox-tools--confirm-deletions)
                  (lambda (_deletions) t)))
-        (sandbox-tools--apply-plan root summary items))
+        (sandbox-tools--apply-plan root items))
       (should (file-directory-p (expand-file-name "file-to-dir" root)))
       (should (equal (with-temp-buffer
                        (insert-file-contents
@@ -839,9 +918,8 @@ Binds `calls' to a list of (COMMAND NETWORK) for each run, oldest first."
              "mkdir empty-dir; "
              "ln -s target.txt rel-link; ln -s /etc/passwd abs-link; "
              "echo x > 'space file'; echo y > 'trail '"))
-    (let* ((summary (sandbox-tools--summary root))
-           (items (sandbox-tools--build-plan summary root)))
-      (sandbox-tools--apply-plan root summary items)
+    (let ((items (sandbox-tools--summary-items root)))
+      (sandbox-tools--apply-plan root items)
       (should (= (file-modes (expand-file-name "keep.txt" root)) #o755))
       (should (= (file-modes (expand-file-name "dir" root)) #o700))
       (should (equal (with-temp-buffer
@@ -863,7 +941,7 @@ Binds `calls' to a list of (COMMAND NETWORK) for each run, oldest first."
       ;; Selecting an unsafe symlink is refused before anything is applied.
       (dolist (item items)
         (setf (sandbox-tools-item-selected item) t))
-      (should-error (sandbox-tools--apply-plan root summary items)
+      (should-error (sandbox-tools--apply-plan root items)
                     :type 'user-error))))
 
 (ert-deftest sandbox-tools-test-apply-restores-directory-metadata ()
@@ -878,11 +956,12 @@ Binds `calls' to a list of (COMMAND NETWORK) for each run, oldest first."
     (sandbox-tools-tests--run
      (concat "touch -d '2001-01-01 00:00:00' dir; "
              "echo more >> dir/file.txt; echo hidden >> .hidden"))
-    (let* ((summary (sandbox-tools--summary root))
-           (items (sandbox-tools--build-plan summary root)))
-      (should (member ".d..t...... dir/" summary))
-      (sandbox-tools--apply-plan root summary items)
-      (let ((remaining (sandbox-tools--summary root)))
+    (let* ((items (sandbox-tools--summary-items root))
+           (lines (mapcar #'sandbox-tools-item-line items)))
+      (should (member ".d..t...... dir/" lines))
+      (sandbox-tools--apply-plan root items)
+      (let ((remaining (mapcar #'sandbox-tools-item-line
+                               (sandbox-tools--summary-items root))))
         (should (seq-some (lambda (line)
                             (string-suffix-p " .hidden" line))
                           remaining))
@@ -900,14 +979,84 @@ Binds `calls' to a list of (COMMAND NETWORK) for each run, oldest first."
     (make-symbolic-link "target.txt" (expand-file-name "gone-link" root))
     (sandbox-tools-tests--run
      "rm gone.txt 'trail gone ' gone-link; rmdir gone-dir")
-    (let* ((summary (sandbox-tools--summary root))
-           (items (sandbox-tools--build-plan summary root)))
-      (should (member "*deleting   trail gone " summary))
+    (let ((items (sandbox-tools--summary-items root)))
+      (should (member "*deleting   trail gone "
+                      (mapcar #'sandbox-tools-item-line items)))
       (cl-letf (((symbol-function 'sandbox-tools--confirm-deletions)
                  (lambda (_deletions) t)))
-        (sandbox-tools--apply-plan root summary items))
+        (sandbox-tools--apply-plan root items))
       (dolist (file '("gone.txt" "trail gone " "gone-dir" "gone-link"))
         (should-not (file-exists-p (expand-file-name file root)))))))
+
+(ert-deftest sandbox-tools-test-apply-directory-metadata-only ()
+  "Applying only a directory item restores its mode and timestamp."
+  (sandbox-tools-tests--with-bwrap
+    (make-directory (expand-file-name "dir" root))
+    (sandbox-tools-tests--write "dir/file.txt" "old\n")
+    (set-file-modes (expand-file-name "dir" root) #o755)
+    (should (equal (sandbox-tools-tests--run
+                    (concat "chmod 700 dir; echo new > dir/file.txt; "
+                            "touch -d '2001-01-01' dir"))
+                   "exit 0\n"))
+    (let ((items (sandbox-tools--summary-items root)))
+      (should (seq-some (lambda (item)
+                          (equal (sandbox-tools-item-path item)
+                                 "dir/file.txt"))
+                        items))
+      (dolist (item items)
+        (setf (sandbox-tools-item-selected item)
+              (string-suffix-p "/" (sandbox-tools-item-path item))))
+      (sandbox-tools--apply-plan root items)
+      (should (= (file-modes (expand-file-name "dir" root)) #o700))
+      (should (equal (format-time-string
+                      "%Y-%m-%d"
+                      (file-attribute-modification-time
+                       (file-attributes (expand-file-name "dir" root))))
+                     "2001-01-01"))
+      (should (equal (with-temp-buffer
+                       (insert-file-contents
+                        (expand-file-name "dir/file.txt" root))
+                       (buffer-string))
+                     "old\n")))))
+
+(ert-deftest sandbox-tools-test-apply-replaces-symlink-with-directory ()
+  "A selected directory replaces a host symlink without following it."
+  (sandbox-tools-tests--with-bwrap
+    (let ((outside (file-name-as-directory (make-temp-file "sandbox-outside" t))))
+      (unwind-protect
+          (progn
+            (make-symbolic-link outside (expand-file-name "link" root))
+            (should (equal (sandbox-tools-tests--run
+                            "rm link; mkdir link; echo new > link/f")
+                           "exit 0\n"))
+            (let ((items (sandbox-tools--summary-items root)))
+              (sandbox-tools--apply-plan root items)
+              (should (file-directory-p (expand-file-name "link" root)))
+              (should-not (file-symlink-p (expand-file-name "link" root)))
+              (should (equal (with-temp-buffer
+                               (insert-file-contents
+                                (expand-file-name "link/f" root))
+                               (buffer-string))
+                             "new\n"))
+              (should (directory-empty-p outside))))
+        (delete-directory outside t)))))
+
+(ert-deftest sandbox-tools-test-apply-refuses-paths-outside-project ()
+  "Selected deletions cannot follow a host symlink outside the project."
+  (sandbox-tools-tests--with-project
+    (let* ((outside (file-name-as-directory (make-temp-file "sandbox-outside" t)))
+           (victim (expand-file-name "victim" outside)))
+      (unwind-protect
+          (progn
+            (with-temp-file victim (insert "keep\n"))
+            (make-symbolic-link outside (expand-file-name "escape" root))
+            (let ((items (list (sandbox-tools-item--make
+                                :path "escape/victim" :kind 'delete
+                                :selected t))))
+              (should-error (sandbox-tools--apply-plan root items)
+                            :type 'user-error))
+            (should (file-exists-p victim)))
+        (delete-directory outside t)))))
 
 (provide 'sandbox-tools-tests)
 ;;; sandbox-tools-tests.el ends here

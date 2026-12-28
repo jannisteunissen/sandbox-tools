@@ -134,7 +134,8 @@ listed here."
   "Project-level network whitelist file name, relative to the project root.
 It has the same format as `sandbox-tools-network-whitelist': one entry
 per line, with `#' comments.  The file is read from the host, never from
-inside the sandbox."
+inside the sandbox.  Domains approved while running a command are
+appended to it; symlinked whitelist files are refused."
   :type 'string)
 
 (defconst sandbox-tools--workdir "/workspace" "Project path inside the sandbox.")
@@ -196,202 +197,116 @@ else `default-directory'.  Refuses broad roots such as / or HOME."
        (locate-library "sandbox-tools")))
   "Directory containing the sandbox-tools files.")
 
-(defconst sandbox-tools--hostname-regexp
-  "\\`[a-z0-9]\\(?:[a-z0-9-]\\{0,61\\}[a-z0-9]\\)?\\(?:\\.[a-z0-9]\\(?:[a-z0-9-]\\{0,61\\}[a-z0-9]\\)?\\)*\\'"
-  "Regexp matching one lowercase DNS hostname.")
-
-(defconst sandbox-tools--ipv4-regexp
-  "\\`[0-9]\\{1,3\\}\\.[0-9]\\{1,3\\}\\.[0-9]\\{1,3\\}\\.[0-9]\\{1,3\\}\\'"
-  "Regexp matching an IPv4 address literal.")
-
 (defun sandbox-tools--netproxy-file ()
   "Return the path of the Python network proxy helper."
   (and sandbox-tools--install-dir
        (expand-file-name "sandbox-tools-netproxy.py"
                          sandbox-tools--install-dir)))
 
-(defun sandbox-tools--parse-domain-entry (entry &optional allow-wildcard)
-  "Parse whitelist ENTRY and return (HOST WILDCARD PORT).
-ENTRY may be HOST, HOST:PORT or *.HOST, optionally copied from a URL.
-Signal a `user-error' if ENTRY is malformed or wildcards are not allowed."
-  (let ((text (downcase (string-trim entry))))
-    (when (string-match "\\`[a-z][a-z0-9+.-]*://" text)
-      (setq text (substring text (match-end 0))))
-    (when (string-match "[/?#]" text)
-      (setq text (substring text 0 (match-beginning 0))))
-    (let ((wildcard nil))
-      (cond ((string-prefix-p "*." text)
-             (unless allow-wildcard
-               (user-error "Wildcards are not allowed here: %s" entry))
-             (setq wildcard t
-                   text (substring text 2)))
-            ((string-match-p "\\*" text)
-             (user-error "Wildcard must be written *.domain: %s" entry)))
-      (when (string-empty-p text)
-        (user-error "Empty domain"))
-      (when (or (string-prefix-p "[" text)
-                (> (cl-count ?: text) 1))
-        (user-error "IP addresses cannot be whitelisted: %s" entry))
-      (let ((host text)
-            (port nil))
-        (when (string-match "\\`\\(.+\\):\\([^:]*\\)\\'" text)
-          (setq host (match-string 1 text)
-                port (match-string 2 text))
-          (unless (string-match-p "\\`[0-9]+\\'" port)
-            (user-error "Invalid port in %s" entry))
-          (setq port (string-to-number port))
-          (unless (and (>= port 1) (<= port 65535))
-            (user-error "Port out of range in %s" entry)))
-        (when (string-suffix-p "." host)
-          (setq host (substring host 0 -1)))
-        (unless (and (<= (length host) 253)
-                     (string-match-p sandbox-tools--hostname-regexp host))
-          (user-error "Invalid domain %s" entry))
-        (when (string-match-p sandbox-tools--ipv4-regexp host)
-          (user-error "IP addresses cannot be whitelisted: %s" entry))
-        (when (and wildcard (not (string-match-p "\\." host)))
-          (user-error "Wildcard domain needs at least two labels: %s" entry))
-        (list host wildcard port)))))
-
-(defun sandbox-tools--format-domain-rule (rule)
-  "Return canonical whitelist string for parsed RULE (HOST WILDCARD PORT)."
-  (pcase-let ((`(,host ,wildcard ,port) rule))
-    (concat (if wildcard "*." "") host
-            (if port (format ":%d" port) ""))))
-
-(defun sandbox-tools--normalize-domain-entry (entry &optional allow-wildcard)
-  "Return ENTRY in canonical form, or signal a `user-error'."
-  (sandbox-tools--format-domain-rule
-   (sandbox-tools--parse-domain-entry entry allow-wildcard)))
-
-(defun sandbox-tools--domain-rule-matches-p (host port rule)
-  "Non-nil if parsed whitelist RULE matches HOST on PORT."
-  (pcase-let ((`(,rule-host ,wildcard ,rule-port) rule))
-    (and (if rule-port
-             (= port rule-port)
-           (memq port '(80 443)))
-         (if wildcard
-             (string-suffix-p (concat "." rule-host) host)
-           (string= host rule-host)))))
-
-(defun sandbox-tools--network-domain-match-p (host port entry)
-  "Non-nil if normalized ENTRY matches HOST on PORT."
-  (sandbox-tools--domain-rule-matches-p
-   host port (sandbox-tools--parse-domain-entry entry t)))
-
-(defun sandbox-tools--network-allowed-p (host port rules)
-  "Non-nil if HOST on PORT is allowed by parsed whitelist RULES."
-  (seq-some (lambda (rule)
-              (sandbox-tools--domain-rule-matches-p host port rule))
-            rules))
-
-(defun sandbox-tools--network-local-host-p (host)
-  "Non-nil if HOST is an IP literal or an obviously local hostname."
-  (let ((host (downcase (string-trim host))))
-    (when (string-suffix-p "." host)
-      (setq host (substring host 0 -1)))
-    (or (string-match-p sandbox-tools--ipv4-regexp host)
-        (string-match-p ":" host)
-        (member host '("localhost" "home.arpa"))
-        (string-suffix-p ".localhost" host)
-        (string-suffix-p ".local" host)
-        (string-suffix-p ".internal" host)
-        (string-suffix-p ".home.arpa" host)
-        (not (string-match-p "\\." host)))))
-
 (defun sandbox-tools--network-project-file (root)
-  "Return the network whitelist file path for project ROOT."
+  "Return the network whitelist file path for project ROOT.
+Signal a `user-error' if the configured name is invalid or the file is
+a symbolic link."
   (let ((name sandbox-tools-network-whitelist-file))
     (when (or (not (stringp name))
               (string-empty-p name)
               (file-name-absolute-p name)
               (member ".." (split-string name "/" t)))
       (user-error "Invalid `sandbox-tools-network-whitelist-file': %S" name))
-    (expand-file-name name root)))
+    (let ((file (expand-file-name name root)))
+      (when (file-symlink-p file)
+        (user-error "Refusing symlinked network whitelist file: %s" file))
+      file)))
 
-(defun sandbox-tools--network-global-rules ()
-  "Return the parsed entries of `sandbox-tools-network-whitelist'."
-  (mapcar (lambda (entry)
-            (condition-case err
-                (sandbox-tools--parse-domain-entry entry t)
-              (user-error
-               (user-error "Invalid `sandbox-tools-network-whitelist' entry %S: %s"
-                           entry (error-message-string err)))))
-          sandbox-tools-network-whitelist))
-
-(defun sandbox-tools--network-read-project-rules (root)
-  "Return the parsed whitelist rules of project ROOT's file."
+(defun sandbox-tools--network-rule-args (root)
+  "Return Python helper arguments for ROOT's whitelist sources."
   (let ((file (sandbox-tools--network-project-file root)))
-    (when (file-exists-p file)
+    (append
+     (when (file-exists-p file)
+       (list "--rules" file))
+     (mapcan (lambda (entry) (list (concat "--allow=" entry)))
+             sandbox-tools-network-whitelist))))
+
+(defun sandbox-tools--network-check (root entries)
+  "Check declared whitelist ENTRIES against ROOT's whitelists.
+Return a list of (STATUS . ENTRY) pairs, where STATUS is \"allowed\" or
+\"missing\".  Signal a `user-error' if an entry is invalid or local."
+  (let ((helper (sandbox-tools--netproxy-file)))
+    (unless (and helper (file-exists-p helper))
+      (user-error "Network proxy helper not found: %s" helper))
+    (let ((coding-system-for-read 'utf-8-unix)
+          (coding-system-for-write 'utf-8-unix))
       (with-temp-buffer
-        (insert-file-contents file)
-        (let ((line-no 0)
-              (rules nil))
-          (while (not (eobp))
-            (setq line-no (1+ line-no))
-            (let* ((line (buffer-substring-no-properties
-                          (line-beginning-position) (line-end-position)))
-                   (clean (string-trim (car (split-string line "#")))))
-              (when (and clean (not (string-empty-p clean)))
-                (condition-case err
-                    (push (sandbox-tools--parse-domain-entry clean t) rules)
-                  (user-error
-                   (user-error "%s:%d: %s" file line-no
-                               (error-message-string err))))))
-            (forward-line 1))
-          (nreverse rules))))))
+        (let* ((status (apply #'call-process
+                              "python3" nil t nil helper "check"
+                              (append
+                               (sandbox-tools--network-rule-args root)
+                               (list "--") entries)))
+               (output (string-trim (buffer-string))))
+          (unless (eq status 0)
+            (user-error "Network whitelist check failed: %s" output))
+          (mapcar (lambda (line)
+                    (pcase-let ((`(,kind ,entry)
+                                 (split-string line "\t")))
+                      (cons kind entry)))
+                  (split-string output "\n" t)))))))
 
-(defun sandbox-tools--network-read-project-whitelist (root)
-  "Return the normalized whitelist entries of project ROOT's file."
-  (mapcar #'sandbox-tools--format-domain-rule
-          (sandbox-tools--network-read-project-rules root)))
+(defun sandbox-tools--approve-domain (entry)
+  "Ask whether whitelist ENTRY may be added to the project."
+  (y-or-n-p (format "Sandbox network: add %s to this project's whitelist? "
+                    entry)))
 
-(defun sandbox-tools--approve-domain (host port command)
-  "Ask whether HOST on PORT may be used by COMMAND."
-  (let* ((target (if port
-                     (format "%s:%d" host port)
-                   (format "%s (ports 80/443)" host)))
-         (cmd (truncate-string-to-width
-               (replace-regexp-in-string "[ \t\n]+" " " command)
-               80 nil nil "…")))
-    (y-or-n-p (format "Sandbox network: allow %s for `%s'? " target cmd))))
+(defun sandbox-tools--network-add-project-entries (root entries)
+  "Append whitelist ENTRIES to project ROOT's network whitelist file.
+Refuse to modify the file if a visiting buffer has unsaved changes."
+  (let* ((file (sandbox-tools--network-project-file root))
+         (buffer (find-buffer-visiting file))
+         (text (concat (mapconcat #'identity entries "\n") "\n")))
+    (when (and buffer (buffer-modified-p buffer))
+      (user-error "Network whitelist %s has unsaved changes; save it first"
+                  file))
+    (if buffer
+        (with-current-buffer buffer
+          (goto-char (point-max))
+          (unless (or (bobp) (bolp))
+            (insert "\n"))
+          (insert text)
+          (save-buffer))
+      (with-temp-buffer
+        (when (file-exists-p file)
+          (insert-file-contents file))
+        (goto-char (point-max))
+        (unless (or (bobp) (bolp))
+          (insert "\n"))
+        (insert text)
+        (let ((coding-system-for-write 'utf-8-unix))
+          (write-region (point-min) (point-max) file nil 'silent))))))
 
-(defun sandbox-tools--network-prepare (root command network)
-  "Validate NETWORK for COMMAND in ROOT and approve declared domains.
+(defun sandbox-tools--network-prepare (root network)
+  "Validate NETWORK for ROOT and persist newly approved domains.
 NETWORK nil means no network; t enables the proxy with whitelist-only
 access; a list declares the host[:port] entries the command needs.
-Return nil, t, or a list of extra entries approved for this run."
+Return non-nil if network access should be enabled."
   (when network
-    (let* ((declared
-            (cond ((eq network t) nil)
-                  ((and (listp network) (seq-every-p #'stringp network))
-                   (mapcar (lambda (entry)
-                             (pcase-let ((`(,host ,_wildcard ,port)
-                                          (sandbox-tools--parse-domain-entry
-                                           entry nil)))
-                               (cons host port)))
-                           network))
-                  (t (user-error "Invalid network request: %S" network))))
-           (existing (append
-                      (sandbox-tools--network-global-rules)
-                      (sandbox-tools--network-read-project-rules root)))
-           (extra nil))
-      (dolist (domain declared)
-        (let* ((host (car domain))
-               (port (cdr domain))
-               (rule (list host nil port))
-               (entry (sandbox-tools--format-domain-rule rule)))
-          (when (sandbox-tools--network-local-host-p host)
-            (user-error "Refusing network access to local/private host %s" host))
-          (unless (if port
-                      (sandbox-tools--network-allowed-p host port existing)
-                    (and (sandbox-tools--network-allowed-p host 80 existing)
-                         (sandbox-tools--network-allowed-p host 443 existing)))
-            (unless (sandbox-tools--approve-domain host port command)
-              (user-error "Network access to %s denied" entry))
-            (push entry extra)
-            (push rule existing))))
-      (or (delete-dups extra) t))))
+    (let ((declared
+           (cond ((eq network t) nil)
+                 ((and (listp network) (seq-every-p #'stringp network))
+                  network)
+                 (t (user-error "Invalid network request: %S" network)))))
+      (when declared
+        (let ((missing
+               (delete-dups
+                (mapcar #'cdr
+                        (seq-filter (lambda (result)
+                                      (equal (car result) "missing"))
+                                    (sandbox-tools--network-check
+                                     root declared))))))
+          (dolist (entry missing)
+            (unless (sandbox-tools--approve-domain entry)
+              (user-error "Network access to %s denied" entry)))
+          (when missing
+            (sandbox-tools--network-add-project-entries root missing))))
+      t)))
 
 (defun sandbox-tools-edit-network-whitelist ()
   "Open the current project's network whitelist file."
@@ -437,36 +352,22 @@ Relative paths are taken relative to `sandbox-tools--workdir'."
 
 ;;;; Network proxy
 
-(defun sandbox-tools--network-start (root network)
-  "Start a per-command network proxy for ROOT and return runtime info.
-NETWORK is t or a list of extra whitelist entries for this run."
+(defun sandbox-tools--network-start (root)
+  "Start a per-command network proxy for ROOT and return runtime info."
   (sandbox-tools--check-programs "python3")
   (let ((helper (sandbox-tools--netproxy-file)))
     (unless (and helper (file-exists-p helper))
       (user-error "Network proxy helper not found: %s" helper))
     (let* ((dir (file-name-as-directory
                  (make-temp-file "sandbox-tools-net-" t)))
-           (rules-file (expand-file-name "rules.txt" dir))
            (ready (expand-file-name "proxy.ready" dir))
            (socket (expand-file-name "proxy.sock" dir))
            (proxy-proc nil)
            (proxy-buf nil)
            (net (list :dir dir :socket socket :helper helper
-                      :proxy-proc nil :proxy-buf nil))
-           (rules
-            (delete-dups
-             (append
-              (sandbox-tools--network-global-rules)
-              (sandbox-tools--network-read-project-rules root)
-              (when (listp network)
-                (mapcar (lambda (entry)
-                          (sandbox-tools--parse-domain-entry entry t))
-                        network))))))
+                      :proxy-proc nil :proxy-buf nil)))
       (condition-case err
           (progn
-            (with-temp-file rules-file
-              (dolist (rule rules)
-                (insert (sandbox-tools--format-domain-rule rule) "\n")))
             (setq proxy-buf (generate-new-buffer " *sandbox-netproxy*"))
             (setq net (plist-put net :proxy-buf proxy-buf))
             (setq proxy-proc
@@ -478,10 +379,10 @@ NETWORK is t or a list of extra whitelist entries for this run."
                    :connection-type 'pipe
                    :coding 'utf-8-unix
                    :command
-                   (list "python3" helper "proxy"
-                         "--socket" socket
-                         "--rules" rules-file
-                         "--ready-file" ready)))
+                   (append
+                    (list "python3" helper "proxy" "--socket" socket)
+                    (sandbox-tools--network-rule-args root)
+                    (list "--ready-file" ready))))
             (setq net (plist-put net :proxy-proc proxy-proc))
             (ignore-errors (process-send-eof proxy-proc))
             (let ((deadline (+ (float-time) 3.0)))
@@ -714,13 +615,13 @@ exit $status"
 
 (defun sandbox-tools--start (root callback command network stdin max-output)
   "Start COMMAND for ROOT now.  Only `sandbox-tools--next' calls this.
-NETWORK is nil, t or a list of extra allowed whitelist entries.
+NETWORK is non-nil when the filtering proxy should be enabled.
 MAX-OUTPUT, if non-nil, overrides `sandbox-tools-max-output'."
   (let ((net nil))
     (condition-case err
         (progn
           (when network
-            (setq net (sandbox-tools--network-start root network)))
+            (setq net (sandbox-tools--network-start root)))
           (let* ((spill (format "/tmp/out.%s" (format-time-string "%s%N")))
                  (script (sandbox-tools--wrapper-script
                           command stdin spill
@@ -760,7 +661,8 @@ MAX-OUTPUT, if non-nil, overrides `sandbox-tools-max-output'."
 (defun sandbox-tools--run (callback command &optional network stdin max-output)
   "Run COMMAND in a fresh sandbox and call CALLBACK with the result text.
 NETWORK nil disables network access.  t enables the filtering proxy;
-a list enables it and declares those host[:port] domains for confirmation.
+a list enables it and declares those host[:port] domains to add to the
+project whitelist after confirmation.
 STDIN, if non-nil, is a string sent to the command's standard input.
 MAX-OUTPUT, if non-nil, overrides `sandbox-tools-max-output' for this
 command.  Commands for the same project are queued and run one at a
@@ -775,7 +677,7 @@ time, in order.  CALLBACK is called exactly once."
             (unless (and helper (file-exists-p helper))
               (user-error "Network proxy helper not found: %s" helper))))
         (let ((network (sandbox-tools--network-prepare
-                        root command network-request)))
+                        root network-request)))
           (setf (gethash root sandbox-tools--queue)
                 (nconc (gethash root sandbox-tools--queue)
                        (list (list callback command network stdin max-output))))

@@ -80,8 +80,8 @@ gitlab.com:443
 
 An entry without a port allows ports 80 and 443. `*.host` matches subdomains
 at DNS label boundaries. Domains declared by `run_command` that are not
-whitelisted are confirmed before the command starts. Other unlisted domains
-receive HTTP 403.
+whitelisted are confirmed and appended to the project's `.sandbox-whitelist`
+file. Other unlisted domains receive HTTP 403.
 
 ## gptel tools
 
@@ -99,9 +99,11 @@ receive HTTP 403.
 Bind `sandbox-tools-menu` to a key as shown above. The menu provides:
 
 - `d` show diff
+- `s` show status
 - `a` apply selected changes
 - `r` discard sandbox changes
 - `!` run a command in the sandbox (prefix argument enables network)
+- `k` cancel queued and running commands
 - `w` edit the project network whitelist
 
 `sandbox-tools-status` reports whether the sandbox has changes or a running

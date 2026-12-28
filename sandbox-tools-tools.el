@@ -66,7 +66,7 @@ or an array of strings."
 - cwd and env reset each call; /tmp persists.
 - No network unless `network' is true or `domains' is given.
 - With network, only whitelisted domains are reachable. Declare needed
-  `domains' so they can be confirmed before the command runs.
+  `domains' so they can be added to the project whitelist after confirmation.
 - stderr is merged into stdout; long output is truncated (head+tail).
 - Batch independent calls in one response; they run in order."
  :args '((:name "command" :type string

@@ -3,119 +3,177 @@
 Usage: python3 edit_file.py PATH MODE    (MODE is "one" or "all")
 Stdin: "NOLD NNEW\\n" followed by OLD and NEW, NOLD/NNEW being byte counts.
 """
-import sys, os, difflib
 
-def out(s): sys.stdout.buffer.write((s + "\n").encode("utf-8", "surrogateescape"))
-def die(s): out(s); sys.exit(1)
+import difflib
+import os
+import sys
 
-# --- Input -------------------------------------------------------------------
-# Byte-count framing lets OLD/NEW contain any characters without quoting;
-# surrogateescape round-trips bytes that are not valid UTF-8.
-path, mode = sys.argv[1], sys.argv[2]
-blob = sys.stdin.buffer.read()
-head, rest = blob.split(b"\n", 1)
-n_old, n_new = (int(x) for x in head.split())
-d = lambda b: b.decode("utf-8", "surrogateescape")
-old, new = d(rest[:n_old]), d(rest[n_old:n_old + n_new])
 
-if not old:
-    die("edit_file FAILED: `old' is empty; create the file with run_command.")
-if not os.path.isfile(path):
-    die("edit_file FAILED: %s does not exist; create it with run_command." % path)
-with open(path, "r", encoding="utf-8", errors="surrogateescape", newline="") as f:
-    src = f.read()
+def out(text):
+    """Write TEXT as one UTF-8 line to stdout."""
+    sys.stdout.buffer.write((text + "\n").encode("utf-8", "surrogateescape"))
 
-# --- Line endings ------------------------------------------------------------
-# Work in LF internally.  A consistently-CRLF file is converted back on write;
-# a mixed-ending file is never normalised (the fuzzy passes still match it,
-# since rstrip()/strip() ignore a trailing \r).
-crlf = "\r\n" in src and src.count("\r\n") == src.count("\n")
-if crlf:
-    src = src.replace("\r\n", "\n")
-old, new = old.replace("\r\n", "\n"), new.replace("\r\n", "\n")
-SL = src.split("\n")
 
-def indent(l): return l[:len(l) - len(l.lstrip())]
+def die(message):
+    """Report MESSAGE and exit unsuccessfully."""
+    out(message)
+    sys.exit(1)
 
-# Longest indentation shared by all non-blank lines.
-def common(ls): return os.path.commonprefix([indent(l) for l in ls if l.strip()])
 
-def finish(res, n, how):
-    """Write the result and report success."""
-    if res == src:
+def decode(data):
+    """Decode DATA, preserving bytes that are not valid UTF-8."""
+    return data.decode("utf-8", "surrogateescape")
+
+
+def read_request():
+    """Return (PATH, MODE, OLD, NEW) from the command line and stdin."""
+    path, mode = sys.argv[1], sys.argv[2]
+    blob = sys.stdin.buffer.read()
+    head, rest = blob.split(b"\n", 1)
+    n_old, n_new = (int(field) for field in head.split())
+    old = decode(rest[:n_old])
+    new = decode(rest[n_old:n_old + n_new])
+    return path, mode, old, new
+
+
+def indent(line):
+    """Return the leading whitespace of LINE."""
+    return line[:len(line) - len(line.lstrip())]
+
+
+def common_indent(lines):
+    """Return the longest indentation shared by all non-blank LINES."""
+    return os.path.commonprefix([indent(line) for line in lines if line.strip()])
+
+
+def reindent(line, old_indent, new_indent):
+    """Replace OLD_INDENT with NEW_INDENT, keeping relative indentation."""
+    if not line.strip():
+        return line
+    prefix = os.path.commonprefix([indent(line), old_indent])
+    return new_indent + line[len(prefix):]
+
+
+def find_windows(lines, pattern, key):
+    """Return start indices of non-overlapping PATTERN matches in LINES.
+KEY maps each line to the text used for comparison."""
+    pattern_keys = [key(line) for line in pattern]
+    line_keys = [key(line) for line in lines]
+    width = len(pattern)
+    starts = []
+    index = 0
+    while index <= len(line_keys) - width:
+        if line_keys[index:index + width] == pattern_keys:
+            starts.append(index)
+            index += width              # Skip past the match: no overlaps.
+        else:
+            index += 1
+    return starts
+
+
+def strip_trailing(line):
+    """Comparison key that ignores trailing whitespace."""
+    return line.rstrip()
+
+
+def strip_indentation(line):
+    """Comparison key that ignores all surrounding whitespace."""
+    return line.strip()
+
+
+def finish(path, source, result, count, how, crlf):
+    """Write RESULT to PATH and report success."""
+    if result == source:
         die("edit_file: nothing to do — `new' is identical to `old'.")
-    with open(path, "w", encoding="utf-8", errors="surrogateescape", newline="") as f:
-        f.write(res.replace("\n", "\r\n") if crlf else res)
-    out("edit_file OK: %s, %d replacement(s) [%s]" % (path, n, how))
+    with open(path, "w", encoding="utf-8", errors="surrogateescape",
+              newline="") as handle:
+        handle.write(result.replace("\n", "\r\n") if crlf else result)
+    out("edit_file OK: %s, %d replacement(s) [%s]" % (path, count, how))
     sys.exit(0)
 
-# --- 1. Exact substring match ------------------------------------------------
-c = src.count(old)
-if c and (c == 1 or mode == "all"):
-    finish(src.replace(old, new, -1 if mode == "all" else 1), c, "exact")
-if c > 1:
-    # Ambiguous: report where each (non-overlapping, like str.count) match is.
-    ls, i = [], src.find(old)
-    while i >= 0:
-        ls.append(src.count("\n", 0, i) + 1)
-        i = src.find(old, i + len(old))
-    die("edit_file FAILED: `old' matches %d times in %s (lines %s). Include more "
-        "surrounding context so it is unique, or pass replace_all=true."
-        % (c, path, ", ".join(map(str, ls))))
 
-# --- 2. Whitespace-tolerant, line-based fallbacks ----------------------------
-# A trailing newline in `old' yields a final empty element; drop it (and the
-# one in `new') so the match does not demand an extra blank line.  An empty
-# `new' becomes no lines at all, so the matched lines are deleted outright.
-OL = old.split("\n")
-NL = new.split("\n") if new else []
-if len(OL) > 1 and OL[-1] == "":
-    OL.pop()
-    if NL and NL[-1] == "":
-        NL.pop()
+def main():
+    path, mode, old, new = read_request()
+    if not old:
+        die("edit_file FAILED: `old' is empty; create the file with run_command.")
+    if not os.path.isfile(path):
+        die("edit_file FAILED: %s does not exist; create it with run_command." % path)
+    with open(path, "r", encoding="utf-8", errors="surrogateescape",
+              newline="") as handle:
+        source = handle.read()
 
-def windows(key):
-    """Start indices of non-overlapping runs of file lines equal to OL under key."""
-    ko, ks, n = [key(l) for l in OL], [key(l) for l in SL], len(OL)
-    ws, i = [], 0
-    while i <= len(ks) - n:
-        if ks[i:i + n] == ko:
-            ws.append(i)
-            i += n                      # skip past the match: no overlaps
-        else:
-            i += 1
-    return ws
+    # Work in LF internally.  A consistently-CRLF file is converted back on
+    # write; a mixed-ending file is never normalised (the fuzzy passes still
+    # match it, since rstrip()/strip() ignore a trailing \r).
+    crlf = "\r\n" in source and source.count("\r\n") == source.count("\n")
+    if crlf:
+        source = source.replace("\r\n", "\n")
+    old = old.replace("\r\n", "\n")
+    new = new.replace("\r\n", "\n")
+    source_lines = source.split("\n")
 
-def reindent(l, oi, si):
-    """Swap `old''s base indent (oi) for the file's (si), keeping relative indent."""
-    if not l.strip():
-        return l
-    return si + l[len(os.path.commonprefix([indent(l), oi])):]
+    # --- 1. Exact substring match --------------------------------------------
+    count = source.count(old)
+    if count and (count == 1 or mode == "all"):
+        result = source.replace(old, new, -1 if mode == "all" else 1)
+        finish(path, source, result, count, "exact", crlf)
+    if count > 1:
+        # Ambiguous: report where each (non-overlapping, like str.count) match is.
+        match_lines = []
+        index = source.find(old)
+        while index >= 0:
+            match_lines.append(source.count("\n", 0, index) + 1)
+            index = source.find(old, index + len(old))
+        die("edit_file FAILED: `old' matches %d times in %s (lines %s). Include more "
+            "surrounding context so it is unique, or pass replace_all=true."
+            % (count, path, ", ".join(map(str, match_lines))))
 
-for how, key in (("ignoring trailing whitespace", lambda l: l.rstrip()),
-                 ("ignoring indentation", lambda l: l.strip())):
-    ws = windows(key)
-    if len(ws) == 1 or (ws and mode == "all"):
-        res, oi = SL[:], common(OL)
-        for i in reversed(ws):          # back to front keeps indices valid
-            si = common(SL[i:i + len(OL)])
-            res[i:i + len(OL)] = [reindent(l, oi, si) for l in NL]
-        finish("\n".join(res), len(ws), "%s, at line %d" % (how, ws[0] + 1))
-    if len(ws) > 1:
-        die("edit_file FAILED: `old' matches %d places %s (lines %s); add more "
-            "context or pass replace_all=true."
-            % (len(ws), how, ", ".join(str(i + 1) for i in ws)))
+    # --- 2. Whitespace-tolerant, line-based fallbacks ------------------------
+    # A trailing newline in `old' yields a final empty element; drop it (and the
+    # one in `new') so the match does not demand an extra blank line.  An empty
+    # `new' becomes no lines at all, so the matched lines are deleted outright.
+    old_lines = old.split("\n")
+    new_lines = new.split("\n") if new else []
+    if len(old_lines) > 1 and old_lines[-1] == "":
+        old_lines.pop()
+        if new_lines and new_lines[-1] == "":
+            new_lines.pop()
 
-# --- 3. Not found: point the model at the most similar lines -----------------
-probe = next((l for l in OL if l.strip()), "").strip()
-cand = sorted(((difflib.SequenceMatcher(None, l.strip(), probe).ratio(), i + 1, l)
-               for i, l in enumerate(SL)), reverse=True)[:3]
-msg = ["edit_file FAILED: `old' not found in %s (%d lines)." % (path, len(SL)),
-       "Copy the text VERBATIM from the file (re-read it first); do not retype it."]
-hits = ["  %5d: %s" % (i, l.rstrip("\r")[:200]) for r, i, l in cand if r > 0.5]
-if hits:
-    msg.append("Closest lines to the first line of `old':")
-    msg += hits
-msg.append("Re-read with: sed -n 'START,ENDp' %s" % path)
-die("\n".join(msg))
+    for how, key in (("ignoring trailing whitespace", strip_trailing),
+                     ("ignoring indentation", strip_indentation)):
+        starts = find_windows(source_lines, old_lines, key)
+        if len(starts) == 1 or (starts and mode == "all"):
+            result_lines = list(source_lines)
+            old_indent = common_indent(old_lines)
+            for index in reversed(starts):  # Back to front keeps indices valid.
+                new_indent = common_indent(source_lines[index:index + len(old_lines)])
+                replacement = [reindent(line, old_indent, new_indent)
+                               for line in new_lines]
+                result_lines[index:index + len(old_lines)] = replacement
+            finish(path, source, "\n".join(result_lines), len(starts),
+                   "%s, at line %d" % (how, starts[0] + 1), crlf)
+        if len(starts) > 1:
+            die("edit_file FAILED: `old' matches %d places %s (lines %s); add more "
+                "context or pass replace_all=true."
+                % (len(starts), how, ", ".join(str(i + 1) for i in starts)))
 
+    # --- 3. Not found: point the model at the most similar lines -------------
+    probe = next((line for line in old_lines if line.strip()), "").strip()
+    candidates = sorted(
+        ((difflib.SequenceMatcher(None, line.strip(), probe).ratio(), i + 1, line)
+         for i, line in enumerate(source_lines)),
+        reverse=True)[:3]
+    message = ["edit_file FAILED: `old' not found in %s (%d lines)."
+               % (path, len(source_lines)),
+               "Copy the text VERBATIM from the file (re-read it first); do not retype it."]
+    hits = ["  %5d: %s" % (i, line.rstrip("\r")[:200])
+            for ratio, i, line in candidates if ratio > 0.5]
+    if hits:
+        message.append("Closest lines to the first line of `old':")
+        message += hits
+    message.append("Re-read with: sed -n 'START,ENDp' %s" % path)
+    die("\n".join(message))
+
+
+if __name__ == "__main__":
+    main()
